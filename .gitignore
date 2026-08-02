@@ -1,0 +1,30 @@
+# Build and packaging intermediates
+/build/
+/dist/
+/work/
+/logs/
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Editors and operating-system metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local runtime data and temporary files
+data.json
+data.json.*
+*.tmp
+*.log

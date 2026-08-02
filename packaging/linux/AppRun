@@ -1,0 +1,4 @@
+#!/bin/sh
+APPDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+export PYTHONUTF8=1
+exec "$APPDIR/usr/bin/sticky-todo-cn/sticky-todo-cn" "$@"

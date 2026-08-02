@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=桌面待办便签
+Comment=轻量桌面待办便签
+Exec=sticky-todo-cn
+Icon=sticky-todo-cn
+Terminal=false
+Categories=Utility;Office;
+StartupNotify=false
