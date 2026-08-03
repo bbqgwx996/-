@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import socket
 import shutil
 import threading
 import uuid
 import calendar
+from copy import deepcopy
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -33,6 +35,7 @@ try:
         set_window_topmost,
         work_area_for_point,
     )
+    from .sync_service import SyncEngine, make_tombstone, utc_now
 except ImportError:
     from platform_services import (
         AutostartManager,
@@ -50,11 +53,12 @@ except ImportError:
         set_window_topmost,
         work_area_for_point,
     )
+    from sync_service import SyncEngine, make_tombstone, utc_now
 
 
 APP_NAME = "StickyTodoCN"
 APP_TITLE = "桌面待办便签"
-DATA_VERSION = 4
+DATA_VERSION = 5
 INSTANCE_PORT = 47631
 PAPER = "#FFF4C7"
 PAPER_DEEP = "#F4D98B"
@@ -134,6 +138,8 @@ class Task:
     duration: str = ""
     completed: bool = False
     completed_on: str | None = None
+    updated_at: str = ""
+    updated_by: str = ""
 
     @classmethod
     def new(cls, order: int) -> "Task":
@@ -146,6 +152,8 @@ class ImportantEvent:
     date: str
     text: str
     completed: bool = False
+    updated_at: str = ""
+    updated_by: str = ""
 
     @classmethod
     def new(cls, event_date: str, text: str) -> "ImportantEvent":
@@ -261,24 +269,37 @@ class DataStore:
                 "font_family": default_font_family(),
                 "wayland_notice_shown": False,
             },
+            "sync": {
+                "enabled": False,
+                "folder": "",
+                "device_id": uuid.uuid4().hex,
+                "last_success_at": None,
+                "tombstones": {"tasks": {}, "important_events": {}},
+            },
         }
 
     def load(self) -> dict:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            return self._normalize(raw)
+            modified = datetime.fromtimestamp(
+                self.path.stat().st_mtime, timezone.utc
+            ).isoformat(timespec="microseconds").replace("+00:00", "Z")
+            return self._normalize(raw, modified)
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return self.defaults()
 
     def load_external(self, path: Path) -> dict:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return self._normalize(raw)
+        modified = datetime.fromtimestamp(
+            path.stat().st_mtime, timezone.utc
+        ).isoformat(timespec="microseconds").replace("+00:00", "Z")
+        return self._normalize(raw, modified)
 
-    def _normalize(self, raw: dict) -> dict:
+    def _normalize(self, raw: dict, fallback_timestamp: str | None = None) -> dict:
         if not isinstance(raw, dict):
             raise ValueError("数据文件必须是 JSON 对象")
         version = raw.get("version")
-        if version not in (1, 2, 3, DATA_VERSION) or not isinstance(raw.get("tasks"), list):
+        if version not in (1, 2, 3, 4, DATA_VERSION) or not isinstance(raw.get("tasks"), list):
             raise ValueError("不支持的数据格式或版本")
         defaults = self.defaults()
         defaults["tasks"] = raw["tasks"]
@@ -288,6 +309,16 @@ class DataStore:
             defaults["window"].update(raw["window"])
         if isinstance(raw.get("settings"), dict):
             defaults["settings"].update(raw["settings"])
+        if isinstance(raw.get("sync"), dict):
+            sync_raw = raw["sync"]
+            for key in ("enabled", "folder", "device_id", "last_success_at"):
+                if key in sync_raw:
+                    defaults["sync"][key] = sync_raw[key]
+            raw_tombstones = sync_raw.get("tombstones")
+            if isinstance(raw_tombstones, dict):
+                for kind in ("tasks", "important_events"):
+                    if isinstance(raw_tombstones.get(kind), dict):
+                        defaults["sync"]["tombstones"][kind] = raw_tombstones[kind]
         if version == 1:
             defaults["settings"]["autostart"] = True
             defaults["settings"]["autostart_initialized"] = False
@@ -296,6 +327,14 @@ class DataStore:
             for task in defaults["tasks"]:
                 if isinstance(task, dict):
                     task["completed_on"] = today_key if task.get("completed") else None
+        migration_time = fallback_timestamp or utc_now()
+        device_id = str(defaults["sync"].get("device_id") or uuid.uuid4().hex)
+        defaults["sync"]["device_id"] = device_id
+        for collection in (defaults["tasks"], defaults["important_events"]):
+            for item in collection:
+                if isinstance(item, dict):
+                    item.setdefault("updated_at", migration_time)
+                    item.setdefault("updated_by", device_id)
         if not defaults["tasks"]:
             defaults["tasks"] = [asdict(Task.new(0))]
         defaults["version"] = DATA_VERSION
@@ -312,6 +351,15 @@ class DataStore:
             return None
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         backup = self.path.with_name(f"data.before-import-{stamp}.json")
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.path, backup)
+        return backup
+
+    def backup_for_sync(self) -> Path | None:
+        if not self.path.exists():
+            return None
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        backup = self.path.with_name(f"data.before-sync-{stamp}.json")
         backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(self.path, backup)
         return backup
@@ -489,10 +537,16 @@ class TaskRow:
         self.update_drag_handle()
 
     def changed(self) -> None:
-        self.task.text = self.text_var.get()
+        new_text = self.text_var.get()
+        changed = self.task.text != new_text
+        self.task.text = new_text
         if not self.important:
-            self.task.duration = self.duration_var.get()
+            new_duration = self.duration_var.get()
+            changed = changed or self.task.duration != new_duration
+            self.task.duration = new_duration
             self.update_drag_handle()
+        if changed:
+            self.app.touch_item(self.task)
         self.app.schedule_save()
         if self.important:
             self.app.calendar_changed()
@@ -501,6 +555,7 @@ class TaskRow:
         self.task.completed = not self.task.completed
         if not self.important:
             self.task.completed_on = date.today().isoformat() if self.task.completed else None
+        self.app.touch_item(self.task)
         self.done_var.set(self.task.completed)
         self.apply_style()
         self.app.schedule_save()
@@ -591,6 +646,15 @@ class StickyTodoApp:
         self.midnight_job = None
         self.calendar_popup: CalendarPopup | None = None
         self.appearance_dialog: AppearanceDialog | None = None
+        self.sync_dialog: SyncSettingsDialog | None = None
+        self.sync_job = None
+        self.sync_running = False
+        self.sync_pending = False
+        self.sync_closing = False
+        self.sync_status = "idle"
+        self.sync_generation = 0
+        self.sync_results: queue.Queue = queue.Queue()
+        self.sync_poll_job = None
         self.current_date = date.today()
         self.events = self._parse_events(self.data.get("important_events", []))
         self.dismissed_alert_dates = {
@@ -621,12 +685,15 @@ class StickyTodoApp:
         self._initialize_autostart()
         self.refresh_date_state(force=True)
         self._schedule_midnight_refresh()
-        self.root.bind("<FocusIn>", lambda _e: self.refresh_date_state())
+        self.root.bind("<FocusIn>", self._on_focus_in)
         self.root.bind("<B1-Motion>", self.drag_task, add="+")
         self.root.bind("<ButtonRelease-1>", self.end_task_drag, add="+")
         self.root.bind("<ButtonRelease-1>", self.end_drag, add="+")
         if self.is_docked and self.dock_edge in ("left", "right"):
             self.root.after_idle(lambda: self.dock(self.dock_edge, remember=False))
+        self._update_sync_indicator()
+        if self.sync_enabled:
+            self.root.after(1200, self.request_sync)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     @staticmethod
@@ -644,6 +711,8 @@ class StickyTodoApp:
                             date=event_date,
                             text=text,
                             completed=bool(raw.get("completed", False)),
+                            updated_at=str(raw.get("updated_at", "")),
+                            updated_by=str(raw.get("updated_by", "")),
                         )
                     )
             except (AttributeError, TypeError, ValueError):
@@ -698,6 +767,18 @@ class StickyTodoApp:
             cursor="hand2", padx=5, command=self.toggle_calendar,
         )
         self.date_button.pack(side="left", padx=(7, 0), pady=(3, 0))
+        self.sync_button = tk.Button(
+            header, text="☁", bg=PAPER_DEEP, fg=MUTED,
+            activebackground=HEADER_HOVER, activeforeground=ACCENT,
+            font=("Segoe UI Symbol", 11), relief="flat", bd=0,
+            cursor="hand2", padx=4, command=lambda: self.request_sync(manual=True),
+        )
+        self.sync_button.pack(side="left", padx=(3, 0), pady=(3, 0))
+        self.sync_button.bind(
+            "<Enter>", lambda _e: self.show_status(
+                getattr(self.sync_button, "tooltip_text", "同步")
+            )
+        )
         self.alert_button = tk.Button(
             header, text="!", bg=ACCENT, fg="white", activebackground="#B94F3B",
             activeforeground="white", font=("Segoe UI", 10, "bold"), relief="flat",
@@ -831,6 +912,9 @@ class StickyTodoApp:
         self.menu.add_command(label="外观设置…", command=self.open_appearance_settings)
         self.menu.add_command(label="导入数据…", command=self.import_data)
         self.menu.add_separator()
+        self.menu.add_command(label="立即同步", command=lambda: self.request_sync(manual=True))
+        self.menu.add_command(label="同步设置…", command=self.open_sync_settings)
+        self.menu.add_separator()
         self.menu.add_command(label="退出", command=self.close)
 
     def _set_scrollbar(self, first: str, last: str) -> None:
@@ -849,6 +933,216 @@ class StickyTodoApp:
             self.root.after_cancel(self.status_job)
         self.status_job = self.root.after(4500, self.status_label.pack_forget)
 
+    @property
+    def sync_config(self) -> dict:
+        return self.data.setdefault(
+            "sync",
+            {
+                "enabled": False, "folder": "", "device_id": uuid.uuid4().hex,
+                "last_success_at": None,
+                "tombstones": {"tasks": {}, "important_events": {}},
+            },
+        )
+
+    @property
+    def sync_enabled(self) -> bool:
+        return bool(self.sync_config.get("enabled") and self.sync_config.get("folder"))
+
+    @property
+    def device_id(self) -> str:
+        value = str(self.sync_config.get("device_id") or uuid.uuid4().hex)
+        self.sync_config["device_id"] = value
+        return value
+
+    def touch_item(self, item: Task | ImportantEvent) -> None:
+        item.updated_at = utc_now()
+        item.updated_by = self.device_id
+
+    def record_deletion(self, kind: str, item_id: str) -> None:
+        tombstones = self.sync_config.setdefault(
+            "tombstones", {"tasks": {}, "important_events": {}}
+        )
+        values = tombstones.setdefault(kind, {})
+        values[str(item_id)] = make_tombstone(self.device_id)
+
+    def _on_focus_in(self, event=None) -> None:
+        if event is not None and event.widget is not self.root:
+            return
+        self.refresh_date_state()
+        if self.sync_enabled:
+            self.request_sync()
+
+    def _update_sync_indicator(self) -> None:
+        if not hasattr(self, "sync_button"):
+            return
+        if not self.sync_enabled:
+            title = "同步已暂停" if self.sync_config.get("folder") else "同步未配置"
+            color = MUTED
+        elif self.sync_status in ("queued", "syncing"):
+            color, title = ACCENT, "正在同步"
+        elif self.sync_status == "error":
+            color, title = "#C94444", "同步失败，点击重试"
+        elif not self.sync_config.get("last_success_at"):
+            color, title = ACCENT, "等待首次同步"
+        else:
+            color, title = TEXT, "已同步，点击立即同步"
+        self.sync_button.configure(fg=color)
+        self.sync_button.tooltip_text = title
+
+    def open_sync_settings(self) -> None:
+        if self.sync_dialog and self.sync_dialog.exists():
+            self.sync_dialog.show()
+            return
+        self.sync_dialog = SyncSettingsDialog(self)
+
+    def set_sync_configuration(self, folder: str, enabled: bool) -> None:
+        folder = str(Path(folder).resolve()) if folder else ""
+        changed_source = folder != str(self.sync_config.get("folder", ""))
+        first_enable = enabled and not self.sync_enabled
+        if enabled and not folder:
+            raise ValueError("请先选择同步文件夹")
+        if enabled and not Path(folder).is_dir():
+            raise OSError(f"同步文件夹不可用：{folder}")
+        if changed_source or first_enable:
+            self.save()
+            self.store.backup_for_sync()
+        self.sync_config["folder"] = folder
+        self.sync_config["enabled"] = bool(enabled)
+        self.sync_generation += 1
+        self.sync_status = "idle"
+        self.save()
+        self._update_sync_indicator()
+        if self.sync_enabled:
+            self.request_sync(manual=True)
+
+    def disconnect_sync(self) -> None:
+        self.sync_config["enabled"] = False
+        self.sync_config["folder"] = ""
+        self.sync_generation += 1
+        self.sync_status = "idle"
+        self.save()
+        self._update_sync_indicator()
+
+    def request_sync(self, manual: bool = False) -> None:
+        if not self.sync_enabled:
+            if manual:
+                self.open_sync_settings()
+            return
+        if self.sync_running:
+            self.sync_pending = True
+            return
+        if self.sync_job:
+            try:
+                self.root.after_cancel(self.sync_job)
+            except tk.TclError:
+                pass
+        self.sync_status = "queued"
+        self._update_sync_indicator()
+        self.sync_job = self.root.after(0 if manual else 1200, self._start_sync)
+
+    def _sync_snapshot(self) -> dict:
+        snapshot = deepcopy(self.data)
+        snapshot["tasks"] = [asdict(task) for task in self.tasks]
+        snapshot["important_events"] = [asdict(event) for event in self.events]
+        snapshot["dismissed_alert_dates"] = sorted(self.dismissed_alert_dates)
+        return snapshot
+
+    def _start_sync(self) -> None:
+        self.sync_job = None
+        if not self.sync_enabled or self.sync_running or self.sync_closing:
+            return
+        self.sync_running = True
+        self.sync_status = "syncing"
+        self._update_sync_indicator()
+        folder = Path(str(self.sync_config["folder"]))
+        device_id = self.device_id
+        snapshot = self._sync_snapshot()
+        generation = self.sync_generation
+
+        def worker() -> None:
+            try:
+                result, warnings = SyncEngine(folder, device_id).sync(snapshot)
+                error = None
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                result, warnings, error = None, [], str(exc)
+            self.sync_results.put((result, warnings, error, generation))
+
+        threading.Thread(target=worker, name="StickyTodoSync", daemon=True).start()
+        self._poll_sync_result()
+
+    def _poll_sync_result(self) -> None:
+        self.sync_poll_job = None
+        if self.sync_closing:
+            return
+        try:
+            result, warnings, error, generation = self.sync_results.get_nowait()
+        except queue.Empty:
+            if self.sync_running:
+                self.sync_poll_job = self.root.after(50, self._poll_sync_result)
+            return
+        self._finish_sync(result, warnings, error, generation)
+
+    def _finish_sync(
+        self, result: dict | None, warnings: list[str], error: str | None,
+        generation: int,
+    ) -> None:
+        self.sync_running = False
+        if self.sync_closing:
+            return
+        if generation != self.sync_generation or not self.sync_enabled:
+            self.sync_pending = False
+            self.sync_status = "idle"
+            self._update_sync_indicator()
+            if self.sync_enabled:
+                self.request_sync()
+            return
+        if error:
+            self.sync_status = "error"
+            self._update_sync_indicator()
+            self.show_status(f"同步失败：{error}")
+        elif result is not None:
+            before = json.dumps(
+                {
+                    "tasks": [asdict(task) for task in self.tasks if not task_is_blank(task)],
+                    "events": [asdict(event) for event in self.events],
+                    "dismissed": sorted(self.dismissed_alert_dates),
+                }, ensure_ascii=False, sort_keys=True,
+            )
+            self.data["tasks"] = result["tasks"]
+            self.data["important_events"] = result["important_events"]
+            self.data["dismissed_alert_dates"] = result["dismissed_alert_dates"]
+            self.sync_config["tombstones"] = result["tombstones"]
+            self.sync_config["last_success_at"] = utc_now()
+            self.events = self._parse_events(result["important_events"])
+            self.dismissed_alert_dates = set(result["dismissed_alert_dates"])
+            self._load_rows()
+            if self.save_job:
+                try:
+                    self.root.after_cancel(self.save_job)
+                except tk.TclError:
+                    pass
+                self.save_job = None
+            after = json.dumps(
+                {
+                    "tasks": [asdict(task) for task in self.tasks if not task_is_blank(task)],
+                    "events": [asdict(event) for event in self.events],
+                    "dismissed": sorted(self.dismissed_alert_dates),
+                }, ensure_ascii=False, sort_keys=True,
+            )
+            self.sync_status = "idle"
+            self._update_sync_indicator()
+            self.save(schedule_sync=False)
+            self._update_alerts()
+            if self.calendar_popup and self.calendar_popup.exists():
+                self.calendar_popup.refresh()
+            message = "同步完成" if before == after else "已合并其他设备的更新"
+            if warnings:
+                message += f"；跳过 {len(warnings)} 个异常文件"
+            self.show_status(message)
+        if self.sync_pending:
+            self.sync_pending = False
+            self.request_sync()
+
     def _load_rows(self) -> None:
         tasks = []
         for i, raw in enumerate(self.data["tasks"]):
@@ -865,6 +1159,8 @@ class StickyTodoApp:
                             if raw.get("completed_on")
                             else None
                         ),
+                        updated_at=str(raw.get("updated_at", "")),
+                        updated_by=str(raw.get("updated_by", "")),
                     )
                 )
             except (TypeError, AttributeError):
@@ -873,9 +1169,12 @@ class StickyTodoApp:
             tasks = [Task.new(0)]
         while len(tasks) < 3:
             tasks.append(Task.new(len(tasks)))
-        self.tasks = normalize_task_order(
-            purge_expired_completed_tasks(tasks, self.current_date)
-        )
+        kept = purge_expired_completed_tasks(tasks, self.current_date)
+        kept_ids = {task.id for task in kept}
+        for task in tasks:
+            if task.id not in kept_ids and not task_is_blank(task):
+                self.record_deletion("tasks", task.id)
+        self.tasks = normalize_task_order(kept)
         self.rebuild_rows()
 
     def rebuild_rows(self, focus_index: int | None = None) -> None:
@@ -968,6 +1267,7 @@ class StickyTodoApp:
             return
         target = self.drag_target_row
         old_order = [task.id for task in self.tasks]
+        old_positions = {task.id: task.order for task in self.tasks}
         scroll_position = self.canvas.yview()[0] if self.canvas.winfo_exists() else 0.0
         if target:
             self.tasks = reorder_active_task(
@@ -975,6 +1275,9 @@ class StickyTodoApp:
             )
         self._clear_task_drag()
         if [task.id for task in self.tasks] != old_order:
+            for task in self.tasks:
+                if old_positions.get(task.id) != task.order and not task_is_blank(task):
+                    self.touch_item(task)
             self.rebuild_rows()
             self.root.after_idle(lambda: self.canvas.yview_moveto(scroll_position))
         else:
@@ -1001,12 +1304,15 @@ class StickyTodoApp:
         if row not in self.rows:
             return
         if row.important:
+            self.record_deletion("important_events", row.task.id)
             self.events = [event for event in self.events if event.id != row.task.id]
             focus_index = 0
         else:
             focus_index = next(
                 (i for i, task in enumerate(self.tasks) if task.id == row.task.id), 0
             )
+            if not task_is_blank(row.task) or row.task.updated_at:
+                self.record_deletion("tasks", row.task.id)
             self.tasks = [task for task in self.tasks if task.id != row.task.id]
             self.tasks = normalize_task_order(self.tasks)
         self.selected_row = None
@@ -1034,6 +1340,10 @@ class StickyTodoApp:
                 kept.append(task)
         kept = normalize_task_order(kept)
         if [task.id for task in kept] != [task.id for task in self.tasks]:
+            kept_ids = {task.id for task in kept}
+            for task in self.tasks:
+                if task.id not in kept_ids and task.updated_at:
+                    self.record_deletion("tasks", task.id)
             self.tasks = kept
             self.rebuild_rows()
 
@@ -1089,6 +1399,7 @@ class StickyTodoApp:
         self.small_strike_font.configure(family=self.font_family)
         self.root.configure(bg=BORDER)
         self._build_ui()
+        self._update_sync_indicator()
         self.rebuild_rows()
         self.refresh_date_state(force=True)
         if was_docked and dock_edge:
@@ -1124,6 +1435,19 @@ class StickyTodoApp:
             messagebox.showerror("无法导入", f"备份当前数据失败：\n{exc}", parent=self.root)
             return
 
+        imported_task_ids = {
+            str(item.get("id")) for item in imported["tasks"] if isinstance(item, dict)
+        }
+        imported_event_ids = {
+            str(item.get("id"))
+            for item in imported.get("important_events", []) if isinstance(item, dict)
+        }
+        for task in self.tasks:
+            if not task_is_blank(task) and task.id not in imported_task_ids:
+                self.record_deletion("tasks", task.id)
+        for event in self.events:
+            if event.id not in imported_event_ids:
+                self.record_deletion("important_events", event.id)
         self.data["tasks"] = imported["tasks"]
         self.data["important_events"] = imported.get("important_events", [])
         self.data["dismissed_alert_dates"] = imported.get("dismissed_alert_dates", [])
@@ -1135,6 +1459,11 @@ class StickyTodoApp:
             str(value) for value in self.data["dismissed_alert_dates"]
         }
         self._load_rows()
+        for task in self.tasks:
+            if not task_is_blank(task):
+                self.touch_item(task)
+        for event in self.events:
+            self.touch_item(event)
         self.apply_appearance(imported_theme, imported_font)
         self.save()
         backup_text = f"\n原数据备份：{backup.name}" if backup else ""
@@ -1152,7 +1481,9 @@ class StickyTodoApp:
         clean = text.strip()
         if not clean:
             return False
-        self.events.append(ImportantEvent.new(event_date.isoformat(), clean))
+        event = ImportantEvent.new(event_date.isoformat(), clean)
+        self.touch_item(event)
+        self.events.append(event)
         self.calendar_changed(rebuild=event_date == self.current_date)
         return True
 
@@ -1161,6 +1492,8 @@ class StickyTodoApp:
             event.id == event_id and event.date == self.current_date.isoformat()
             for event in self.events
         )
+        if any(event.id == event_id for event in self.events):
+            self.record_deletion("important_events", event_id)
         self.events = [event for event in self.events if event.id != event_id]
         self.calendar_changed(rebuild=was_today)
 
@@ -1168,6 +1501,7 @@ class StickyTodoApp:
         for event in self.events:
             if event.id == event_id:
                 event.completed = not event.completed
+                self.touch_item(event)
                 break
         self.calendar_changed(rebuild=True)
 
@@ -1197,9 +1531,12 @@ class StickyTodoApp:
         if force or changed:
             self.date_var.set(format_date_cn(today))
             if changed:
-                self.tasks = normalize_task_order(
-                    purge_expired_completed_tasks(self.tasks, today)
-                )
+                kept = purge_expired_completed_tasks(self.tasks, today)
+                kept_ids = {task.id for task in kept}
+                for task in self.tasks:
+                    if task.id not in kept_ids and not task_is_blank(task):
+                        self.record_deletion("tasks", task.id)
+                self.tasks = normalize_task_order(kept)
                 self.rebuild_rows()
             self._update_alerts()
             if self.calendar_popup and self.calendar_popup.exists():
@@ -1473,8 +1810,14 @@ class StickyTodoApp:
             self.root.after_cancel(self.save_job)
         self.save_job = self.root.after(350, self.save)
 
-    def save(self) -> None:
+    def save(self, schedule_sync: bool = True) -> None:
+        pending_save = self.save_job
         self.save_job = None
+        if pending_save:
+            try:
+                self.root.after_cancel(pending_save)
+            except tk.TclError:
+                pass
         self.data["tasks"] = [asdict(task) for task in self.tasks]
         self.data["important_events"] = [asdict(event) for event in self.events]
         self.data["dismissed_alert_dates"] = sorted(self.dismissed_alert_dates)
@@ -1494,6 +1837,8 @@ class StickyTodoApp:
         self.data["settings"]["theme"] = self.theme_name
         self.data["settings"]["font_family"] = self.font_family
         self.store.save(self.data)
+        if schedule_sync and self.sync_enabled and not self.sync_closing:
+            self.request_sync()
 
     def show(self) -> None:
         self.root.after(0, self._show_on_ui_thread)
@@ -1509,15 +1854,20 @@ class StickyTodoApp:
         self.root.focus_force()
 
     def close(self) -> None:
+        self.sync_closing = True
         if self.calendar_popup and self.calendar_popup.exists():
             self.calendar_popup.close()
         if self.appearance_dialog and self.appearance_dialog.exists():
             self.appearance_dialog.close()
+        if self.sync_dialog and self.sync_dialog.exists():
+            self.sync_dialog.close()
         if self.window_animation_target:
             target = self.window_animation_target
             self._cancel_window_animation()
             set_native_window_bounds(self.root, target[2], target[3], target[0], target[1])
-        for attribute in ("save_job", "status_job", "midnight_job"):
+        for attribute in (
+            "save_job", "status_job", "midnight_job", "sync_job", "sync_poll_job"
+        ):
             job = getattr(self, attribute, None)
             if job:
                 try:
@@ -1634,6 +1984,142 @@ class AppearanceDialog:
             self.top.destroy()
         if self.app.appearance_dialog is self:
             self.app.appearance_dialog = None
+
+
+class SyncSettingsDialog:
+    WIDTH, HEIGHT = 470, 285
+
+    def __init__(self, app: StickyTodoApp):
+        self.app = app
+        self.top = tk.Toplevel(app.root)
+        self.top.withdraw()
+        self.top.title("同步设置")
+        self.top.configure(bg=PAPER_LIGHT)
+        self.top.resizable(False, False)
+        self.top.transient(app.root)
+        set_window_topmost(self.top, True)
+        self.folder_var = tk.StringVar(value=str(app.sync_config.get("folder", "")))
+        self.enabled_var = tk.BooleanVar(value=bool(app.sync_config.get("enabled", False)))
+        self._build()
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+        self.top.bind("<Escape>", lambda _e: self.close())
+        self.top.deiconify()
+        self._position()
+        self.show()
+
+    def exists(self) -> bool:
+        try:
+            return bool(self.top.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def show(self) -> None:
+        if self.exists():
+            self.top.deiconify()
+            self.top.lift()
+            self.top.focus_force()
+
+    def _build(self) -> None:
+        card = tk.Frame(self.top, bg=PAPER_LIGHT, padx=22, pady=18)
+        card.pack(fill="both", expand=True)
+        tk.Label(
+            card, text="跨设备云盘同步", bg=PAPER_LIGHT, fg=TEXT,
+            font=(self.app.font_family, 12, "bold"), anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            card,
+            text="请选择 OneDrive、Dropbox、坚果云等客户端正在同步的文件夹。\n"
+                 "程序不会读取或保存云盘账号密码。",
+            bg=PAPER_LIGHT, fg=MUTED, font=self.app.small_font,
+            justify="left", anchor="w",
+        ).pack(fill="x", pady=(5, 14))
+
+        path_row = tk.Frame(card, bg=PAPER_LIGHT)
+        path_row.pack(fill="x")
+        self.path_entry = tk.Entry(
+            path_row, textvariable=self.folder_var, state="readonly",
+            readonlybackground=PAPER, fg=TEXT, relief="flat", bd=0,
+            highlightthickness=1, highlightbackground=BORDER,
+            font=self.app.small_font,
+        )
+        self.path_entry.pack(side="left", fill="x", expand=True, ipady=6)
+        tk.Button(
+            path_row, text="选择…", command=self.choose_folder,
+            relief="flat", bd=0, bg=PAPER_DEEP, fg=TEXT,
+            activebackground=HEADER_HOVER, font=self.app.small_font,
+            cursor="hand2", padx=12, pady=6,
+        ).pack(side="left", padx=(8, 0))
+
+        tk.Checkbutton(
+            card, text="启用自动同步", variable=self.enabled_var,
+            bg=PAPER_LIGHT, fg=TEXT, activebackground=PAPER_LIGHT,
+            selectcolor=PAPER, font=self.app.normal_font,
+        ).pack(anchor="w", pady=(13, 6))
+        last = self.app.sync_config.get("last_success_at")
+        last_text = f"上次成功：{last}" if last else "尚未完成过同步"
+        tk.Label(
+            card, text=last_text, bg=PAPER_LIGHT, fg=MUTED,
+            font=self.app.small_font, anchor="w",
+        ).pack(fill="x")
+
+        actions = tk.Frame(card, bg=PAPER_LIGHT)
+        actions.pack(fill="x", side="bottom", pady=(15, 0))
+        tk.Button(
+            actions, text="断开", command=self.disconnect, relief="flat", bd=0,
+            bg=PAPER_LIGHT, fg=ACCENT, activebackground=HEADER_HOVER,
+            font=self.app.small_font, cursor="hand2", padx=10, pady=6,
+        ).pack(side="left")
+        tk.Button(
+            actions, text="取消", command=self.close, relief="flat", bd=0,
+            bg=PAPER_DEEP, fg=TEXT, activebackground=HEADER_HOVER,
+            font=self.app.normal_font, cursor="hand2", padx=18, pady=6,
+        ).pack(side="right")
+        tk.Button(
+            actions, text="保存", command=self.apply, relief="flat", bd=0,
+            bg=ACCENT, fg="white", activebackground=HEADER_HOVER,
+            activeforeground=TEXT, font=self.app.normal_font, cursor="hand2",
+            padx=18, pady=6,
+        ).pack(side="right", padx=(0, 8))
+
+    def choose_folder(self) -> None:
+        selected = filedialog.askdirectory(
+            parent=self.top, title="选择云盘同步文件夹",
+            initialdir=self.folder_var.get() or str(Path.home()),
+        )
+        if selected:
+            self.folder_var.set(selected)
+            self.enabled_var.set(True)
+
+    def apply(self) -> None:
+        try:
+            self.app.set_sync_configuration(
+                self.folder_var.get(), self.enabled_var.get()
+            )
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("无法保存同步设置", str(exc), parent=self.top)
+            return
+        self.close()
+        self.app.show_status("同步设置已保存")
+
+    def disconnect(self) -> None:
+        self.app.disconnect_sync()
+        self.close()
+        self.app.show_status("已断开同步，本地数据保持不变")
+
+    def _position(self) -> None:
+        self.app.root.update_idletasks()
+        x = self.app.root.winfo_rootx() + max(20, (self.app.root.winfo_width() - self.WIDTH) // 2)
+        y = self.app.root.winfo_rooty() + 45
+        left, top, right, bottom = work_area_for_point(x, y)
+        x = min(max(left, x), max(left, right - self.WIDTH))
+        y = min(max(top, y), max(top, bottom - self.HEIGHT))
+        set_native_window_bounds(self.top, self.WIDTH, self.HEIGHT, x, y)
+
+    def close(self) -> None:
+        if self.exists():
+            self.top.destroy()
+        if self.app.sync_dialog is self:
+            self.app.sync_dialog = None
 
 
 class CalendarPopup:

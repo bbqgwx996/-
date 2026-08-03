@@ -28,6 +28,7 @@ python3 -m venv "$VENV_DIR"
   --specpath "$BUILD_ROOT" \
   --paths "$PROJECT_ROOT/src" \
   --hidden-import platform_services \
+  --hidden-import sync_service \
   --hidden-import Xlib.ext.randr \
   "$PROJECT_ROOT/src/sticky_todo.py"
 

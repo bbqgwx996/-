@@ -150,6 +150,29 @@ class DataStoreTests(unittest.TestCase):
         self.assertEqual(date.today().isoformat(), loaded["tasks"][0]["completed_on"])
         self.assertIsNone(loaded["tasks"][1]["completed_on"])
 
+    def test_v4_data_receives_sync_metadata_and_local_device_id(self):
+        self.path.parent.mkdir(parents=True)
+        legacy = self.store.defaults()
+        legacy["version"] = 4
+        legacy.pop("sync", None)
+        for task in legacy["tasks"]:
+            task.pop("updated_at", None)
+            task.pop("updated_by", None)
+        self.path.write_text(json.dumps(legacy), encoding="utf-8")
+        loaded = self.store.load()
+        self.assertEqual(DATA_VERSION, loaded["version"])
+        self.assertFalse(loaded["sync"]["enabled"])
+        self.assertTrue(loaded["sync"]["device_id"])
+        self.assertTrue(all(task["updated_at"] for task in loaded["tasks"]))
+        self.assertTrue(all(task["updated_by"] == loaded["sync"]["device_id"] for task in loaded["tasks"]))
+
+    def test_sync_backup_uses_separate_name(self):
+        self.store.save(self.store.defaults())
+        backup = self.store.backup_for_sync()
+        self.assertIsNotNone(backup)
+        self.assertTrue(backup.name.startswith("data.before-sync-"))
+        self.assertEqual(self.path.read_bytes(), backup.read_bytes())
+
 
 class DockingTests(unittest.TestCase):
     def test_detects_left_and_right_snap_zones(self):
@@ -353,6 +376,53 @@ class TaskHeaderLayoutUiTests(unittest.TestCase):
                     header_center = header.winfo_rootx() + header.winfo_width() / 2
                     check_center = check.winfo_rootx() + check.winfo_width() / 2
                     self.assertEqual(header_center, check_center)
+            finally:
+                app.close()
+
+
+@unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "需要图形显示环境")
+class SyncUiTests(unittest.TestCase):
+    def test_cloud_button_and_settings_dialog_are_available(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = tk.Tk()
+            app = StickyTodoApp(root, DataStore(Path(temporary) / "data.json"))
+            try:
+                root.update()
+                self.assertEqual("☁", app.sync_button.cget("text"))
+                self.assertIn("同步未配置", app.sync_button.tooltip_text)
+                app.request_sync(manual=True)
+                root.update()
+                self.assertIsNotNone(app.sync_dialog)
+                self.assertTrue(app.sync_dialog.exists())
+                self.assertFalse(app.sync_dialog.enabled_var.get())
+            finally:
+                app.close()
+
+    def test_enabled_sync_writes_snapshot_and_settles_without_looping(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = tk.Tk()
+            app = StickyTodoApp(root, DataStore(Path(temporary) / "data.json"))
+            cloud = Path(temporary) / "cloud"
+            cloud.mkdir()
+            try:
+                root.update()
+                app.tasks[0].text = "需要同步"
+                app.touch_item(app.tasks[0])
+                app.set_sync_configuration(str(cloud), True)
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    root.update()
+                    if not app.sync_running and app.sync_job is None and app.sync_config.get("last_success_at"):
+                        break
+                    time.sleep(0.01)
+                snapshot = cloud / "StickyTodoCN-sync" / "devices" / f"{app.device_id}.json"
+                self.assertTrue(snapshot.exists())
+                self.assertEqual("idle", app.sync_status)
+                root.update()
+                time.sleep(0.4)
+                root.update()
+                self.assertFalse(app.sync_running)
+                self.assertIsNone(app.sync_job)
             finally:
                 app.close()
 
