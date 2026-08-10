@@ -4,7 +4,7 @@ import tempfile
 import time
 import unittest
 import tkinter as tk
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,6 +15,8 @@ from src.sticky_todo import (
     THEME_PALETTES,
     DataStore,
     ImportantEvent,
+    DailyRecord,
+    DailyTemplate,
     Task,
     alert_visible,
     apply_theme_palette,
@@ -30,6 +32,11 @@ from src.sticky_todo import (
     purge_expired_completed_tasks,
     reorder_active_task,
     task_is_blank,
+    steps_for_rounds,
+    kg_to_display,
+    display_to_kg,
+    weight_goal_progress,
+    weekly_stair_recommendation,
     StickyTodoApp,
     set_native_window_bounds,
     window_animation_position,
@@ -165,6 +172,22 @@ class DataStoreTests(unittest.TestCase):
         self.assertTrue(loaded["sync"]["device_id"])
         self.assertTrue(all(task["updated_at"] for task in loaded["tasks"]))
         self.assertTrue(all(task["updated_by"] == loaded["sync"]["device_id"] for task in loaded["tasks"]))
+
+    def test_v5_data_receives_default_daily_plan_without_losing_tasks(self):
+        self.path.parent.mkdir(parents=True)
+        legacy = self.store.defaults()
+        legacy["version"] = 5
+        legacy["tasks"][0]["text"] = "保留的待办"
+        for key in ("daily_templates", "daily_records", "weight_history", "health_profile"):
+            legacy.pop(key, None)
+        self.path.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+        loaded = self.store.load()
+        self.assertEqual(DATA_VERSION, loaded["version"])
+        self.assertEqual("保留的待办", loaded["tasks"][0]["text"])
+        self.assertEqual(3, loaded["daily_templates"][0]["target_rounds"])
+        self.assertEqual([0, 1, 2, 3, 4], loaded["daily_templates"][0]["weekdays"])
+        self.assertEqual(5, loaded["health_profile"]["floors"])
+        self.assertEqual(12, loaded["health_profile"]["steps_per_floor"])
 
     def test_sync_backup_uses_separate_name(self):
         self.store.save(self.store.defaults())
@@ -309,6 +332,114 @@ class WindowAnimationTests(unittest.TestCase):
         self.assertEqual((100, 0), positions[-1])
         self.assertEqual(sorted(y for _x, y in positions), [y for _x, y in positions])
         self.assertGreater(positions[1][1] - positions[0][1], positions[-1][1] - positions[-2][1])
+
+
+class DailyExerciseTests(unittest.TestCase):
+    def setUp(self):
+        self.template = DailyTemplate(
+            id="stairs", title="爬楼运动", category="stairs",
+            weekdays=[0, 1, 2, 3, 4], target_rounds=3,
+        )
+
+    def test_rounds_convert_to_upward_steps(self):
+        self.assertEqual(180, steps_for_rounds(3, 5, 12))
+        self.assertEqual(0, steps_for_rounds(-1, 5, 12))
+
+    def test_weight_units_and_progress_work_for_loss_or_gain(self):
+        self.assertEqual(120.0, kg_to_display(60.0, "斤"))
+        self.assertEqual(60.0, display_to_kg(120.0, "斤"))
+        self.assertEqual(0.5, weight_goal_progress(80.0, 75.0, 70.0))
+        self.assertEqual(0.5, weight_goal_progress(60.0, 65.0, 70.0))
+        self.assertEqual(1.0, weight_goal_progress(80.0, 65.0, 70.0))
+
+    def test_good_week_suggests_only_one_more_round(self):
+        start = date(2026, 8, 3)
+        records = [
+            DailyRecord(
+                id=f"stairs:{(start + timedelta(days=offset)).isoformat()}",
+                template_id="stairs", date=(start + timedelta(days=offset)).isoformat(),
+                target_rounds=3, completed_rounds=3, completed=True,
+                effort="适中" if offset else "轻松",
+            )
+            for offset in range(5)
+        ]
+        action, target, _reason = weekly_stair_recommendation(
+            records, self.template, date(2026, 8, 10)
+        )
+        self.assertEqual("increase", action)
+        self.assertEqual(4, target)
+
+    def test_discomfort_reduces_and_hard_effort_never_increases(self):
+        start = date(2026, 8, 3)
+        records = [
+            DailyRecord(
+                id=f"r{offset}", template_id="stairs",
+                date=(start + timedelta(days=offset)).isoformat(), target_rounds=3,
+                completed_rounds=3, completed=True, effort="适中",
+                discomfort=offset == 2,
+            )
+            for offset in range(5)
+        ]
+        self.assertEqual(
+            ("reduce", 2),
+            weekly_stair_recommendation(records, self.template, date(2026, 8, 10))[:2],
+        )
+        records[2].discomfort = False
+        records[2].effort = "吃力"
+        self.assertEqual(
+            ("hold", 3),
+            weekly_stair_recommendation(records, self.template, date(2026, 8, 10))[:2],
+        )
+
+
+@unittest.skipUnless(os.name == "nt" or os.environ.get("DISPLAY"), "需要图形显示环境")
+class DailyExerciseUiTests(unittest.TestCase):
+    def test_daily_tab_tracks_rounds_weight_and_recovery_days(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = tk.Tk()
+            app = StickyTodoApp(root, DataStore(Path(temporary) / "data.json"))
+            try:
+                app.current_date = date(2026, 8, 10)  # Monday
+                app.ensure_daily_record(app.current_date)
+                app.switch_tab("daily")
+                root.update()
+                self.assertEqual("每日任务", app.title_label.cget("text"))
+                self.assertEqual(3, app.current_daily_record.target_rounds)
+                for _ in range(3):
+                    app.change_daily_rounds(1)
+                self.assertTrue(app.current_daily_record.completed)
+                self.assertEqual("3 / 3 趟", app.round_count.cget("text"))
+                self.assertEqual("已完成 180级", app.step_count.cget("text"))
+
+                app.save_weight(140, 130, "斤")
+                self.assertEqual(70.0, app.health_profile["current_kg"])
+                self.assertEqual(65.0, app.health_profile["goal_kg"])
+                self.assertEqual(1, len(app.weight_history))
+
+                app.current_date = date(2026, 8, 15)  # Saturday
+                app.ensure_daily_record(app.current_date)
+                app.refresh_daily_view()
+                root.update()
+                self.assertEqual(0, app.current_daily_record.target_rounds)
+                self.assertEqual("今天是恢复日", app.exercise_title.cget("text"))
+                self.assertEqual("disabled", app.round_plus.cget("state"))
+            finally:
+                app.close()
+
+    def test_plan_change_updates_an_unstarted_today_record(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = tk.Tk()
+            app = StickyTodoApp(root, DataStore(Path(temporary) / "data.json"))
+            try:
+                app.current_date = date(2026, 8, 10)
+                app.ensure_daily_record(app.current_date)
+                app.update_stair_plan(4, [0, 2, 4], 6, 10)
+                self.assertEqual(4, app.current_daily_record.target_rounds)
+                self.assertEqual([0, 2, 4], app.stair_template.weekdays)
+                self.assertEqual(6, app.health_profile["floors"])
+                self.assertEqual(10, app.health_profile["steps_per_floor"])
+            finally:
+                app.close()
 
 
 class CalendarFeatureTests(unittest.TestCase):

@@ -58,7 +58,7 @@ except ImportError:
 
 APP_NAME = "StickyTodoCN"
 APP_TITLE = "桌面待办便签"
-DATA_VERSION = 5
+DATA_VERSION = 6
 INSTANCE_PORT = 47631
 PAPER = "#FFF4C7"
 PAPER_DEEP = "#F4D98B"
@@ -160,6 +160,96 @@ class ImportantEvent:
         return cls(id=uuid.uuid4().hex, date=event_date, text=text.strip())
 
 
+@dataclass
+class DailyTemplate:
+    id: str
+    title: str
+    category: str
+    weekdays: list[int]
+    target_rounds: int
+    active: bool = True
+    updated_at: str = ""
+    updated_by: str = ""
+
+
+@dataclass
+class DailyRecord:
+    id: str
+    template_id: str
+    date: str
+    target_rounds: int
+    completed_rounds: int = 0
+    completed: bool = False
+    effort: str = ""
+    discomfort: bool = False
+    updated_at: str = ""
+    updated_by: str = ""
+
+
+@dataclass
+class WeightEntry:
+    id: str
+    date: str
+    kg: float
+    updated_at: str = ""
+    updated_by: str = ""
+
+
+def steps_for_rounds(rounds: int, floors: int = 5, steps_per_floor: int = 12) -> int:
+    return max(0, int(rounds)) * max(1, int(floors)) * max(1, int(steps_per_floor))
+
+
+def kg_to_display(kg: float, unit: str) -> float:
+    return kg * 2.0 if unit == "斤" else kg
+
+
+def display_to_kg(value: float, unit: str) -> float:
+    return value / 2.0 if unit == "斤" else value
+
+
+def weight_goal_progress(start_kg: float | None, current_kg: float | None, goal_kg: float | None) -> float:
+    if start_kg is None or current_kg is None or goal_kg is None or start_kg == goal_kg:
+        return 0.0
+    progress = (current_kg - start_kg) / (goal_kg - start_kg)
+    return max(0.0, min(1.0, progress))
+
+
+def previous_week_bounds(today: date) -> tuple[date, date]:
+    this_monday = today - timedelta(days=today.weekday())
+    start = this_monday - timedelta(days=7)
+    return start, start + timedelta(days=6)
+
+
+def weekly_stair_recommendation(
+    records: list[DailyRecord], template: DailyTemplate, today: date
+) -> tuple[str, int, str] | None:
+    start, end = previous_week_bounds(today)
+    expected_dates = {
+        (start + timedelta(days=offset)).isoformat()
+        for offset in range(7)
+        if (start + timedelta(days=offset)).weekday() in template.weekdays
+    }
+    if not expected_dates:
+        return None
+    selected = [
+        record for record in records
+        if record.template_id == template.id and record.date in expected_dates
+    ]
+    if not selected:
+        return None
+    completed = sum(1 for record in selected if record.completed)
+    if any(record.discomfort for record in selected):
+        return "reduce", max(1, template.target_rounds - 1), "上周记录过疼痛或不适"
+    if any(record.effort == "吃力" for record in selected):
+        return "hold", template.target_rounds, "上周存在吃力记录"
+    good = sum(1 for record in selected if record.effort in ("轻松", "适中"))
+    if completed >= len(expected_dates) and good >= max(1, len(expected_dates) - 1):
+        return "increase", template.target_rounds + 1, "上周全部完成且强度适合"
+    if completed <= 2:
+        return "reduce", max(1, template.target_rounds - 1), "上周完成不足3次"
+    return "hold", template.target_rounds, "建议继续保持当前目标"
+
+
 WEEKDAYS_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 
@@ -252,10 +342,38 @@ class DataStore:
 
     @staticmethod
     def defaults() -> dict:
+        device_id = uuid.uuid4().hex
+        timestamp = utc_now()
+        stair_template = DailyTemplate(
+            # A stable ID lets two independently upgraded devices merge the
+            # built-in stair plan instead of creating duplicate templates.
+            id="daily-stairs",
+            title="爬楼运动",
+            category="stairs",
+            weekdays=[0, 1, 2, 3, 4],
+            target_rounds=3,
+            updated_at=timestamp,
+            updated_by=device_id,
+        )
         return {
             "version": DATA_VERSION,
             "tasks": [asdict(Task.new(i)) for i in range(3)],
             "important_events": [],
+            "daily_templates": [asdict(stair_template)],
+            "daily_records": [],
+            "weight_history": [],
+            "health_profile": {
+                "id": "profile",
+                "start_kg": None,
+                "current_kg": None,
+                "goal_kg": None,
+                "unit": "公斤",
+                "floors": 5,
+                "steps_per_floor": 12,
+                "reviewed_weeks": {},
+                "updated_at": timestamp,
+                "updated_by": device_id,
+            },
             "dismissed_alert_dates": [],
             "window": {
                 "width": DEFAULT_W, "height": DEFAULT_H, "x": None, "y": None,
@@ -272,9 +390,12 @@ class DataStore:
             "sync": {
                 "enabled": False,
                 "folder": "",
-                "device_id": uuid.uuid4().hex,
+                "device_id": device_id,
                 "last_success_at": None,
-                "tombstones": {"tasks": {}, "important_events": {}},
+                "tombstones": {
+                    "tasks": {}, "important_events": {}, "daily_templates": {},
+                    "daily_records": {}, "weight_history": {},
+                },
             },
         }
 
@@ -299,11 +420,16 @@ class DataStore:
         if not isinstance(raw, dict):
             raise ValueError("数据文件必须是 JSON 对象")
         version = raw.get("version")
-        if version not in (1, 2, 3, 4, DATA_VERSION) or not isinstance(raw.get("tasks"), list):
+        if version not in (1, 2, 3, 4, 5, DATA_VERSION) or not isinstance(raw.get("tasks"), list):
             raise ValueError("不支持的数据格式或版本")
         defaults = self.defaults()
         defaults["tasks"] = raw["tasks"]
         defaults["important_events"] = raw.get("important_events", [])
+        for key in ("daily_templates", "daily_records", "weight_history"):
+            if isinstance(raw.get(key), list):
+                defaults[key] = raw[key]
+        if isinstance(raw.get("health_profile"), dict):
+            defaults["health_profile"].update(raw["health_profile"])
         defaults["dismissed_alert_dates"] = raw.get("dismissed_alert_dates", [])
         if isinstance(raw.get("window"), dict):
             defaults["window"].update(raw["window"])
@@ -316,7 +442,10 @@ class DataStore:
                     defaults["sync"][key] = sync_raw[key]
             raw_tombstones = sync_raw.get("tombstones")
             if isinstance(raw_tombstones, dict):
-                for kind in ("tasks", "important_events"):
+                for kind in (
+                    "tasks", "important_events", "daily_templates",
+                    "daily_records", "weight_history",
+                ):
                     if isinstance(raw_tombstones.get(kind), dict):
                         defaults["sync"]["tombstones"][kind] = raw_tombstones[kind]
         if version == 1:
@@ -330,11 +459,23 @@ class DataStore:
         migration_time = fallback_timestamp or utc_now()
         device_id = str(defaults["sync"].get("device_id") or uuid.uuid4().hex)
         defaults["sync"]["device_id"] = device_id
-        for collection in (defaults["tasks"], defaults["important_events"]):
+        if version < 6:
+            for item in defaults["daily_templates"]:
+                item["updated_at"] = migration_time
+                item["updated_by"] = device_id
+            defaults["health_profile"]["updated_at"] = migration_time
+            defaults["health_profile"]["updated_by"] = device_id
+        for collection in (
+            defaults["tasks"], defaults["important_events"],
+            defaults["daily_templates"], defaults["daily_records"],
+            defaults["weight_history"],
+        ):
             for item in collection:
                 if isinstance(item, dict):
                     item.setdefault("updated_at", migration_time)
                     item.setdefault("updated_by", device_id)
+        defaults["health_profile"].setdefault("updated_at", migration_time)
+        defaults["health_profile"].setdefault("updated_by", device_id)
         if not defaults["tasks"]:
             defaults["tasks"] = [asdict(Task.new(0))]
         defaults["version"] = DATA_VERSION
@@ -644,9 +785,13 @@ class StickyTodoApp:
         self.dock_bounds_target: tuple[int, int, int, int] | None = None
         self.status_job = None
         self.midnight_job = None
+        self.native_style_job = None
         self.calendar_popup: CalendarPopup | None = None
         self.appearance_dialog: AppearanceDialog | None = None
         self.sync_dialog: SyncSettingsDialog | None = None
+        self.weight_dialog: WeightDialog | None = None
+        self.plan_dialog: PlanDialog | None = None
+        self.history_dialog: HistoryDialog | None = None
         self.sync_job = None
         self.sync_running = False
         self.sync_pending = False
@@ -657,6 +802,17 @@ class StickyTodoApp:
         self.sync_poll_job = None
         self.current_date = date.today()
         self.events = self._parse_events(self.data.get("important_events", []))
+        self.daily_templates = self._parse_daily_templates(
+            self.data.get("daily_templates", [])
+        )
+        self.daily_records = self._parse_daily_records(
+            self.data.get("daily_records", [])
+        )
+        self.weight_history = self._parse_weight_history(
+            self.data.get("weight_history", [])
+        )
+        self.health_profile = self.data.get("health_profile", {})
+        self.active_tab = str(self.data["settings"].get("active_tab", "todo"))
         self.dismissed_alert_dates = {
             str(value) for value in self.data.get("dismissed_alert_dates", [])
         }
@@ -679,6 +835,7 @@ class StickyTodoApp:
         )
         self.top_var = tk.BooleanVar(value=bool(self.data["settings"]["always_on_top"]))
         self.auto_var = tk.BooleanVar(value=bool(self.data["settings"]["autostart"]))
+        self.ensure_daily_record(self.current_date)
         self._configure_window()
         self._build_ui()
         self._load_rows()
@@ -719,6 +876,73 @@ class StickyTodoApp:
                 continue
         return parsed
 
+    @staticmethod
+    def _parse_daily_templates(raw_items: list) -> list[DailyTemplate]:
+        parsed = []
+        for raw in raw_items:
+            try:
+                weekdays = sorted({
+                    int(value) for value in raw.get("weekdays", [])
+                    if 0 <= int(value) <= 6
+                })
+                parsed.append(DailyTemplate(
+                    id=str(raw.get("id") or uuid.uuid4().hex),
+                    title=str(raw.get("title") or "每日任务"),
+                    category=str(raw.get("category") or "custom"),
+                    weekdays=weekdays,
+                    target_rounds=max(1, int(raw.get("target_rounds", 1))),
+                    active=bool(raw.get("active", True)),
+                    updated_at=str(raw.get("updated_at", "")),
+                    updated_by=str(raw.get("updated_by", "")),
+                ))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        return parsed
+
+    @staticmethod
+    def _parse_daily_records(raw_items: list) -> list[DailyRecord]:
+        parsed = []
+        for raw in raw_items:
+            try:
+                record_date = str(raw.get("date", ""))
+                date.fromisoformat(record_date)
+                parsed.append(DailyRecord(
+                    id=str(raw.get("id") or uuid.uuid4().hex),
+                    template_id=str(raw.get("template_id", "")),
+                    date=record_date,
+                    target_rounds=max(0, int(raw.get("target_rounds", 0))),
+                    completed_rounds=max(0, int(raw.get("completed_rounds", 0))),
+                    completed=bool(raw.get("completed", False)),
+                    effort=str(raw.get("effort", "")),
+                    discomfort=bool(raw.get("discomfort", False)),
+                    updated_at=str(raw.get("updated_at", "")),
+                    updated_by=str(raw.get("updated_by", "")),
+                ))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        return parsed
+
+    @staticmethod
+    def _parse_weight_history(raw_items: list) -> list[WeightEntry]:
+        parsed = []
+        for raw in raw_items:
+            try:
+                entry_date = str(raw.get("date", ""))
+                date.fromisoformat(entry_date)
+                kg = float(raw.get("kg"))
+                if kg <= 0:
+                    continue
+                parsed.append(WeightEntry(
+                    id=str(raw.get("id") or f"weight:{entry_date}"),
+                    date=entry_date,
+                    kg=kg,
+                    updated_at=str(raw.get("updated_at", "")),
+                    updated_by=str(raw.get("updated_by", "")),
+                ))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        return sorted(parsed, key=lambda item: item.date)
+
     def _configure_window(self) -> None:
         self.root.title(APP_TITLE)
         self.root.overrideredirect(True)
@@ -735,9 +959,10 @@ class StickyTodoApp:
         area = work_area_for_point(x + w // 2, y + h // 2)
         x, y, w, h = clamp_window_to_work_area(x, y, w, h, area)
         set_native_window_bounds(self.root, w, h, x, y)
-        self.root.after_idle(self._enable_native_style)
+        self.native_style_job = self.root.after_idle(self._enable_native_style)
 
     def _enable_native_style(self) -> None:
+        self.native_style_job = None
         enable_native_window_style(self.root)
 
     def _build_ui(self) -> None:
@@ -750,15 +975,15 @@ class StickyTodoApp:
         header.bind("<B1-Motion>", self.drag)
         header.bind("<ButtonRelease-1>", self.end_drag)
         header.bind("<Button-3>", self.show_menu)
-        title = tk.Label(
+        self.title_label = tk.Label(
             header, text="今日待办", bg=PAPER_DEEP, fg=TEXT,
             font=(self.font_family, 14, "bold"),
         )
-        title.pack(side="left", padx=(18, 0), pady=(2, 0))
-        title.bind("<ButtonPress-1>", self.start_drag)
-        title.bind("<B1-Motion>", self.drag)
-        title.bind("<ButtonRelease-1>", self.end_drag)
-        title.bind("<Button-3>", self.show_menu)
+        self.title_label.pack(side="left", padx=(18, 0), pady=(2, 0))
+        self.title_label.bind("<ButtonPress-1>", self.start_drag)
+        self.title_label.bind("<B1-Motion>", self.drag)
+        self.title_label.bind("<ButtonRelease-1>", self.end_drag)
+        self.title_label.bind("<Button-3>", self.show_menu)
         self.date_var = tk.StringVar(value=format_date_cn(self.current_date))
         self.date_button = tk.Button(
             header, textvariable=self.date_var, bg=PAPER_DEEP, fg=MUTED,
@@ -810,7 +1035,26 @@ class StickyTodoApp:
             font=self.small_font, anchor="w", padx=14, pady=4,
         )
 
-        labels = tk.Frame(self.full_view, bg=PAPER)
+        self.tab_bar = tk.Frame(self.full_view, bg=PAPER_DEEP, height=32)
+        self.tab_bar.pack(fill="x")
+        self.tab_bar.pack_propagate(False)
+        self.todo_tab_button = tk.Button(
+            self.tab_bar, text="今日待办", command=lambda: self.switch_tab("todo"),
+            relief="flat", bd=0, bg=PAPER_DEEP, fg=TEXT, cursor="hand2",
+            activebackground=HEADER_HOVER, font=self.small_font, padx=16,
+        )
+        self.todo_tab_button.pack(side="left", fill="y", padx=(12, 0))
+        self.daily_tab_button = tk.Button(
+            self.tab_bar, text="每日任务", command=lambda: self.switch_tab("daily"),
+            relief="flat", bd=0, bg=PAPER_DEEP, fg=MUTED, cursor="hand2",
+            activebackground=HEADER_HOVER, font=self.small_font, padx=16,
+        )
+        self.daily_tab_button.pack(side="left", fill="y")
+
+        self.todo_view = tk.Frame(self.full_view, bg=PAPER)
+        self.todo_view.pack(fill="both", expand=True)
+
+        labels = tk.Frame(self.todo_view, bg=PAPER)
         labels.pack(fill="x", padx=(16, 14), pady=(10, 2))
         labels.columnconfigure(2, weight=1)
         tk.Label(labels, text="", width=2, bg=PAPER).grid(row=0, column=0, padx=(0, 1))
@@ -838,7 +1082,7 @@ class StickyTodoApp:
             row=0, column=5, padx=(4, 0)
         )
 
-        body_wrap = tk.Frame(self.full_view, bg=PAPER)
+        body_wrap = tk.Frame(self.todo_view, bg=PAPER)
         body_wrap.pack(fill="both", expand=True, padx=(16, 14), pady=(2, 18))
         self.canvas = tk.Canvas(body_wrap, bg=PAPER, highlightthickness=0, bd=0)
         scrollbar = tk.Scrollbar(body_wrap, orient="vertical", command=self.canvas.yview)
@@ -863,6 +1107,9 @@ class StickyTodoApp:
         )
         for widget in (self.root, self.full_view, body_wrap, self.canvas, self.rows_frame):
             widget.bind("<Button-3>", self.show_menu)
+
+        self._build_daily_view()
+        self.switch_tab(self.active_tab, save=False)
 
         curl = tk.Canvas(self.full_view, width=42, height=28, bg=PAPER, highlightthickness=0)
         curl.place(x=0, rely=1.0, anchor="sw")
@@ -917,6 +1164,281 @@ class StickyTodoApp:
         self.menu.add_separator()
         self.menu.add_command(label="退出", command=self.close)
 
+    def _build_daily_view(self) -> None:
+        self.daily_view = tk.Frame(self.full_view, bg=PAPER)
+        inner = tk.Frame(self.daily_view, bg=PAPER)
+        inner.pack(fill="both", expand=True, padx=18, pady=(10, 18))
+
+        profile = tk.Frame(
+            inner, bg=PAPER_LIGHT, highlightthickness=1, highlightbackground=BORDER,
+            padx=12, pady=8,
+        )
+        profile.pack(fill="x")
+        weight_info = tk.Frame(profile, bg=PAPER_LIGHT)
+        weight_info.pack(side="left", fill="x", expand=True)
+        self.weight_summary = tk.Label(
+            weight_info, text="尚未记录体重", bg=PAPER_LIGHT, fg=TEXT,
+            font=(self.font_family, 10, "bold"), anchor="w",
+        )
+        self.weight_summary.pack(fill="x")
+        self.weight_trend = tk.Label(
+            weight_info, text="", bg=PAPER_LIGHT, fg=MUTED,
+            font=self.small_font, anchor="w",
+        )
+        tk.Button(
+            profile, text="记录体重", command=self.open_weight_dialog,
+            relief="flat", bd=0, bg=PAPER_DEEP, fg=TEXT,
+            activebackground=HEADER_HOVER, font=self.small_font, cursor="hand2",
+            padx=9, pady=4,
+        ).pack(side="right")
+        self.weight_progress_canvas = tk.Canvas(
+            inner, height=6, bg=PAPER, highlightthickness=0,
+        )
+        self.weight_progress_canvas.pack(fill="x", pady=(5, 8))
+
+        exercise = tk.Frame(
+            inner, bg=PAPER_LIGHT, highlightthickness=1, highlightbackground=BORDER,
+            padx=12, pady=8,
+        )
+        exercise.pack(fill="x")
+        self.exercise_title = tk.Label(
+            exercise, text="爬楼运动", bg=PAPER_LIGHT, fg=TEXT,
+            font=(self.font_family, 11, "bold"), anchor="w",
+        )
+        self.exercise_title.pack(fill="x")
+        self.exercise_goal = tk.Label(
+            exercise, text="", bg=PAPER_LIGHT, fg=MUTED,
+            font=self.small_font, anchor="w",
+        )
+        self.exercise_goal.pack(fill="x", pady=(2, 5))
+        counter = tk.Frame(exercise, bg=PAPER_LIGHT)
+        counter.pack(fill="x")
+        self.round_minus = tk.Button(
+            counter, text="－", command=lambda: self.change_daily_rounds(-1),
+            relief="flat", bd=0, bg=PAPER_DEEP, fg=TEXT, width=3,
+            activebackground=HEADER_HOVER, font=self.normal_font, cursor="hand2",
+        )
+        self.round_minus.pack(side="left")
+        self.round_count = tk.Label(
+            counter, text="0 / 3 趟", bg=PAPER_LIGHT, fg=TEXT,
+            font=(self.font_family, 12, "bold"), width=10,
+        )
+        self.round_count.pack(side="left", padx=6)
+        self.round_plus = tk.Button(
+            counter, text="＋", command=lambda: self.change_daily_rounds(1),
+            relief="flat", bd=0, bg=ACCENT, fg="white", width=3,
+            activebackground=HEADER_HOVER, font=self.normal_font, cursor="hand2",
+        )
+        self.round_plus.pack(side="left")
+        self.step_count = tk.Label(
+            counter, text="0级", bg=PAPER_LIGHT, fg=MUTED,
+            font=self.small_font, anchor="e",
+        )
+        self.step_count.pack(side="right")
+
+        self.effort_frame = tk.Frame(exercise, bg=PAPER_LIGHT)
+        tk.Label(
+            self.effort_frame, text="完成感受", bg=PAPER_LIGHT, fg=MUTED,
+            font=self.small_font,
+        ).pack(side="left", padx=(0, 5))
+        self.effort_buttons = {}
+        for effort in ("轻松", "适中", "吃力"):
+            button = tk.Button(
+                self.effort_frame, text=effort,
+                command=lambda value=effort: self.set_daily_effort(value),
+                relief="flat", bd=0, bg=PAPER, fg=TEXT,
+                activebackground=HEADER_HOVER, font=self.small_font,
+                cursor="hand2", padx=6, pady=2,
+            )
+            button.pack(side="left", padx=2)
+            self.effort_buttons[effort] = button
+        self.discomfort_var = tk.BooleanVar(value=False)
+        self.discomfort_check = tk.Checkbutton(
+            self.effort_frame, text="有疼痛或不适", variable=self.discomfort_var,
+            command=lambda: self.set_daily_discomfort(self.discomfort_var.get()),
+            bg=PAPER_LIGHT, fg=ACCENT, activebackground=PAPER_LIGHT,
+            selectcolor=PAPER, font=self.small_font,
+        )
+        self.discomfort_check.pack(side="right")
+
+        self.suggestion_frame = tk.Frame(inner, bg=STATUS_BG, padx=10, pady=5)
+        self.suggestion_label = tk.Label(
+            self.suggestion_frame, text="", bg=STATUS_BG, fg=STATUS_FG,
+            font=self.small_font, anchor="w",
+        )
+        self.suggestion_label.pack(side="left", fill="x", expand=True)
+        tk.Button(
+            self.suggestion_frame, text="接受", command=self.accept_weekly_suggestion,
+            relief="flat", bd=0, bg=ACCENT, fg="white", font=self.small_font,
+            cursor="hand2", padx=7,
+        ).pack(side="right")
+        tk.Button(
+            self.suggestion_frame, text="忽略", command=self.ignore_weekly_suggestion,
+            relief="flat", bd=0, bg=STATUS_BG, fg=STATUS_FG, font=self.small_font,
+            cursor="hand2", padx=7,
+        ).pack(side="right")
+
+        actions = tk.Frame(inner, bg=PAPER)
+        actions.pack(fill="x", pady=(7, 0))
+        tk.Button(
+            actions, text="调整计划", command=self.open_plan_dialog,
+            relief="flat", bd=0, bg=PAPER, fg=ACCENT,
+            activebackground=HEADER_HOVER, font=self.small_font, cursor="hand2",
+        ).pack(side="left")
+        tk.Button(
+            actions, text="查看历史", command=self.open_history_dialog,
+            relief="flat", bd=0, bg=PAPER, fg=MUTED,
+            activebackground=HEADER_HOVER, font=self.small_font, cursor="hand2",
+        ).pack(side="right")
+        self.refresh_daily_view()
+
+    def switch_tab(self, tab: str, save: bool = True) -> None:
+        tab = "daily" if tab == "daily" else "todo"
+        self.active_tab = tab
+        self.todo_view.pack_forget()
+        self.daily_view.pack_forget()
+        if tab == "daily":
+            self.daily_view.pack(fill="both", expand=True)
+            self.title_label.configure(text="每日任务")
+        else:
+            self.todo_view.pack(fill="both", expand=True)
+            self.title_label.configure(text="今日待办")
+        self.todo_tab_button.configure(
+            bg=HEADER_HOVER if tab == "todo" else PAPER_DEEP,
+            fg=TEXT if tab == "todo" else MUTED,
+        )
+        self.daily_tab_button.configure(
+            bg=HEADER_HOVER if tab == "daily" else PAPER_DEEP,
+            fg=TEXT if tab == "daily" else MUTED,
+        )
+        if save:
+            self.schedule_save()
+
+    def current_week_suggestion(self) -> tuple[str, int, str, str] | None:
+        template = self.stair_template
+        if not template:
+            return None
+        start, _end = previous_week_bounds(self.current_date)
+        week_key = start.isoformat()
+        reviewed = self.health_profile.setdefault("reviewed_weeks", {})
+        if week_key in reviewed:
+            return None
+        result = weekly_stair_recommendation(self.daily_records, template, self.current_date)
+        return (*result, week_key) if result else None
+
+    def accept_weekly_suggestion(self) -> None:
+        suggestion = self.current_week_suggestion()
+        template = self.stair_template
+        if not suggestion or not template:
+            return
+        _action, target, _reason, week_key = suggestion
+        self.update_stair_plan(
+            target, template.weekdays,
+            int(self.health_profile.get("floors", 5)),
+            int(self.health_profile.get("steps_per_floor", 12)),
+        )
+        self.health_profile.setdefault("reviewed_weeks", {})[week_key] = "accepted"
+        self.touch_profile()
+        self.refresh_daily_view()
+        self.schedule_save()
+
+    def ignore_weekly_suggestion(self) -> None:
+        suggestion = self.current_week_suggestion()
+        if not suggestion:
+            return
+        week_key = suggestion[3]
+        self.health_profile.setdefault("reviewed_weeks", {})[week_key] = "ignored"
+        self.touch_profile()
+        self.refresh_daily_view()
+        self.schedule_save()
+
+    def refresh_daily_view(self) -> None:
+        if not hasattr(self, "daily_view"):
+            return
+        unit = str(self.health_profile.get("unit", "公斤"))
+        start = self.health_profile.get("start_kg")
+        current = self.health_profile.get("current_kg")
+        goal = self.health_profile.get("goal_kg")
+        if current is None or goal is None:
+            self.weight_summary.configure(text="尚未记录体重 · 点击右侧开始")
+            self.weight_trend.pack_forget()
+            progress = 0.0
+        else:
+            current_display = kg_to_display(float(current), unit)
+            goal_display = kg_to_display(float(goal), unit)
+            progress = weight_goal_progress(
+                float(start) if start is not None else None, float(current), float(goal)
+            )
+            self.weight_summary.configure(
+                text=f"当前 {current_display:.1f}{unit}  →  目标 {goal_display:.1f}{unit}  ·  {progress:.0%}"
+            )
+            earlier = [item for item in self.weight_history if item.date < self.current_date.isoformat()]
+            if earlier:
+                previous = max(earlier, key=lambda item: item.date)
+                delta = kg_to_display(float(current) - previous.kg, unit)
+                direction = "下降" if delta < 0 else "上升" if delta > 0 else "持平"
+                detail = f"{abs(delta):.1f}{unit}" if delta else ""
+                self.weight_trend.configure(text=f"较上次{direction}{detail}")
+                if not self.weight_trend.winfo_ismapped():
+                    self.weight_trend.pack(fill="x", pady=(2, 0))
+            else:
+                self.weight_trend.pack_forget()
+        self.weight_progress_canvas.delete("all")
+        width = max(100, self.weight_progress_canvas.winfo_width() or 340)
+        self.weight_progress_canvas.create_rectangle(0, 1, width, 5, fill=BORDER, outline="")
+        self.weight_progress_canvas.create_rectangle(
+            0, 1, round(width * progress), 5, fill=ACCENT, outline=""
+        )
+
+        record = self.current_daily_record
+        template = self.stair_template
+        floors = int(self.health_profile.get("floors", 5))
+        per_floor = int(self.health_profile.get("steps_per_floor", 12))
+        if not record or not template:
+            return
+        if record.target_rounds <= 0:
+            self.exercise_title.configure(text="今天是恢复日")
+            self.exercise_goal.configure(text="不安排强制爬楼，可以轻松走动或休息")
+            self.round_count.configure(text="恢复")
+            self.step_count.configure(text="0级")
+            self.round_minus.configure(state="disabled")
+            self.round_plus.configure(state="disabled")
+            self.effort_frame.pack_forget()
+        else:
+            target_steps = steps_for_rounds(record.target_rounds, floors, per_floor)
+            completed_steps = steps_for_rounds(record.completed_rounds, floors, per_floor)
+            status = " · 已完成" if record.completed else ""
+            self.exercise_title.configure(text=f"爬楼运动{status}")
+            self.exercise_goal.configure(
+                text=f"今日目标 {record.target_rounds}趟 / {target_steps}级向上台阶 · "
+                     f"每趟{floors}层{floors * per_floor}级"
+            )
+            self.round_count.configure(
+                text=f"{record.completed_rounds} / {record.target_rounds} 趟"
+            )
+            self.step_count.configure(text=f"已完成 {completed_steps}级")
+            self.round_minus.configure(state="normal")
+            self.round_plus.configure(state="normal")
+            self.discomfort_var.set(record.discomfort)
+            if not self.effort_frame.winfo_ismapped():
+                self.effort_frame.pack(fill="x", pady=(6, 0))
+            for value, button in self.effort_buttons.items():
+                button.configure(
+                    bg=ACCENT if value == record.effort else PAPER,
+                    fg="white" if value == record.effort else TEXT,
+                    state="normal" if record.completed else "disabled",
+                )
+
+        suggestion = self.current_week_suggestion()
+        if suggestion:
+            action, target, reason, _week = suggestion
+            verb = "增加到" if action == "increase" else "减少到" if action == "reduce" else "保持"
+            self.suggestion_label.configure(text=f"周建议：{reason}，{verb}{target}趟")
+            if not self.suggestion_frame.winfo_ismapped():
+                self.suggestion_frame.pack(fill="x", pady=(7, 0), before=self.suggestion_frame.master.winfo_children()[-1])
+        else:
+            self.suggestion_frame.pack_forget()
+
     def _set_scrollbar(self, first: str, last: str) -> None:
         first_f, last_f = float(first), float(last)
         self.scrollbar.set(first, last)
@@ -940,7 +1462,10 @@ class StickyTodoApp:
             {
                 "enabled": False, "folder": "", "device_id": uuid.uuid4().hex,
                 "last_success_at": None,
-                "tombstones": {"tasks": {}, "important_events": {}},
+                "tombstones": {
+                    "tasks": {}, "important_events": {}, "daily_templates": {},
+                    "daily_records": {}, "weight_history": {},
+                },
             },
         )
 
@@ -954,9 +1479,126 @@ class StickyTodoApp:
         self.sync_config["device_id"] = value
         return value
 
-    def touch_item(self, item: Task | ImportantEvent) -> None:
+    def touch_item(
+        self, item: Task | ImportantEvent | DailyTemplate | DailyRecord | WeightEntry
+    ) -> None:
         item.updated_at = utc_now()
         item.updated_by = self.device_id
+
+    def touch_profile(self) -> None:
+        self.health_profile["updated_at"] = utc_now()
+        self.health_profile["updated_by"] = self.device_id
+
+    @property
+    def stair_template(self) -> DailyTemplate | None:
+        return next(
+            (item for item in self.daily_templates if item.category == "stairs" and item.active),
+            None,
+        )
+
+    def ensure_daily_record(self, value: date) -> DailyRecord | None:
+        template = self.stair_template
+        if not template:
+            return None
+        key = value.isoformat()
+        existing = next(
+            (item for item in self.daily_records if item.template_id == template.id and item.date == key),
+            None,
+        )
+        if existing:
+            return existing
+        target = template.target_rounds if value.weekday() in template.weekdays else 0
+        record = DailyRecord(
+            id=f"{template.id}:{key}", template_id=template.id, date=key,
+            target_rounds=target, completed=(target == 0),
+        )
+        self.touch_item(record)
+        self.daily_records.append(record)
+        return record
+
+    @property
+    def current_daily_record(self) -> DailyRecord | None:
+        return self.ensure_daily_record(self.current_date)
+
+    def change_daily_rounds(self, delta: int) -> None:
+        record = self.current_daily_record
+        if not record or record.target_rounds <= 0:
+            return
+        record.completed_rounds = max(0, record.completed_rounds + int(delta))
+        record.completed = record.completed_rounds >= record.target_rounds
+        self.touch_item(record)
+        self.refresh_daily_view()
+        self.schedule_save()
+
+    def set_daily_effort(self, effort: str) -> None:
+        record = self.current_daily_record
+        if not record or not record.completed or effort not in ("轻松", "适中", "吃力"):
+            return
+        record.effort = effort
+        self.touch_item(record)
+        self.refresh_daily_view()
+        self.schedule_save()
+
+    def set_daily_discomfort(self, value: bool) -> None:
+        record = self.current_daily_record
+        if not record:
+            return
+        record.discomfort = bool(value)
+        self.touch_item(record)
+        self.refresh_daily_view()
+        self.schedule_save()
+        if value:
+            messagebox.showwarning(
+                "请停止运动",
+                "今天请停止继续增加运动量。若出现胸部不适、眩晕、异常气短、"
+                "心跳异常或明显疼痛，请及时寻求专业医疗建议。",
+                parent=self.root,
+            )
+
+    def save_weight(self, value: float, goal: float, unit: str) -> None:
+        kg = display_to_kg(value, unit)
+        goal_kg = display_to_kg(goal, unit)
+        if not 20 <= kg <= 400 or not 20 <= goal_kg <= 400:
+            raise ValueError("请输入合理的体重和目标体重")
+        key = self.current_date.isoformat()
+        entry = next((item for item in self.weight_history if item.date == key), None)
+        if entry is None:
+            entry = WeightEntry(id=f"weight:{key}", date=key, kg=round(kg, 3))
+            self.weight_history.append(entry)
+        else:
+            entry.kg = round(kg, 3)
+        self.touch_item(entry)
+        if self.health_profile.get("start_kg") is None:
+            self.health_profile["start_kg"] = round(kg, 3)
+        self.health_profile["current_kg"] = round(kg, 3)
+        self.health_profile["goal_kg"] = round(goal_kg, 3)
+        self.health_profile["unit"] = unit
+        self.touch_profile()
+        self.weight_history.sort(key=lambda item: item.date)
+        self.refresh_daily_view()
+        self.schedule_save()
+
+    def update_stair_plan(
+        self, target_rounds: int, weekdays: list[int], floors: int, steps_per_floor: int
+    ) -> None:
+        template = self.stair_template
+        if not template:
+            return
+        template.target_rounds = max(1, min(99, int(target_rounds)))
+        template.weekdays = sorted({int(value) for value in weekdays if 0 <= int(value) <= 6})
+        self.touch_item(template)
+        self.health_profile["floors"] = max(1, min(100, int(floors)))
+        self.health_profile["steps_per_floor"] = max(1, min(100, int(steps_per_floor)))
+        self.touch_profile()
+        record = self.current_daily_record
+        if record and record.completed_rounds == 0:
+            record.target_rounds = (
+                template.target_rounds if self.current_date.weekday() in template.weekdays else 0
+            )
+            record.completed = record.target_rounds == 0
+            self.touch_item(record)
+        self.refresh_daily_view()
+        self.schedule_save()
 
     def record_deletion(self, kind: str, item_id: str) -> None:
         tombstones = self.sync_config.setdefault(
@@ -1044,6 +1686,10 @@ class StickyTodoApp:
         snapshot = deepcopy(self.data)
         snapshot["tasks"] = [asdict(task) for task in self.tasks]
         snapshot["important_events"] = [asdict(event) for event in self.events]
+        snapshot["daily_templates"] = [asdict(item) for item in self.daily_templates]
+        snapshot["daily_records"] = [asdict(item) for item in self.daily_records]
+        snapshot["weight_history"] = [asdict(item) for item in self.weight_history]
+        snapshot["health_profile"] = deepcopy(self.health_profile)
         snapshot["dismissed_alert_dates"] = sorted(self.dismissed_alert_dates)
         return snapshot
 
@@ -1105,15 +1751,28 @@ class StickyTodoApp:
                 {
                     "tasks": [asdict(task) for task in self.tasks if not task_is_blank(task)],
                     "events": [asdict(event) for event in self.events],
+                    "daily_templates": [asdict(item) for item in self.daily_templates],
+                    "daily_records": [asdict(item) for item in self.daily_records],
+                    "weights": [asdict(item) for item in self.weight_history],
+                    "health_profile": self.health_profile,
                     "dismissed": sorted(self.dismissed_alert_dates),
                 }, ensure_ascii=False, sort_keys=True,
             )
             self.data["tasks"] = result["tasks"]
             self.data["important_events"] = result["important_events"]
+            self.data["daily_templates"] = result["daily_templates"]
+            self.data["daily_records"] = result["daily_records"]
+            self.data["weight_history"] = result["weight_history"]
+            self.data["health_profile"] = result["health_profile"]
             self.data["dismissed_alert_dates"] = result["dismissed_alert_dates"]
             self.sync_config["tombstones"] = result["tombstones"]
             self.sync_config["last_success_at"] = utc_now()
             self.events = self._parse_events(result["important_events"])
+            self.daily_templates = self._parse_daily_templates(result["daily_templates"])
+            self.daily_records = self._parse_daily_records(result["daily_records"])
+            self.weight_history = self._parse_weight_history(result["weight_history"])
+            self.health_profile = result["health_profile"]
+            self.ensure_daily_record(self.current_date)
             self.dismissed_alert_dates = set(result["dismissed_alert_dates"])
             self._load_rows()
             if self.save_job:
@@ -1126,6 +1785,10 @@ class StickyTodoApp:
                 {
                     "tasks": [asdict(task) for task in self.tasks if not task_is_blank(task)],
                     "events": [asdict(event) for event in self.events],
+                    "daily_templates": [asdict(item) for item in self.daily_templates],
+                    "daily_records": [asdict(item) for item in self.daily_records],
+                    "weights": [asdict(item) for item in self.weight_history],
+                    "health_profile": self.health_profile,
                     "dismissed": sorted(self.dismissed_alert_dates),
                 }, ensure_ascii=False, sort_keys=True,
             )
@@ -1133,6 +1796,7 @@ class StickyTodoApp:
             self._update_sync_indicator()
             self.save(schedule_sync=False)
             self._update_alerts()
+            self.refresh_daily_view()
             if self.calendar_popup and self.calendar_popup.exists():
                 self.calendar_popup.refresh()
             message = "同步完成" if before == after else "已合并其他设备的更新"
@@ -1368,6 +2032,24 @@ class StickyTodoApp:
             return
         self.appearance_dialog = AppearanceDialog(self)
 
+    def open_weight_dialog(self) -> None:
+        if self.weight_dialog and self.weight_dialog.exists():
+            self.weight_dialog.show()
+            return
+        self.weight_dialog = WeightDialog(self)
+
+    def open_plan_dialog(self) -> None:
+        if self.plan_dialog and self.plan_dialog.exists():
+            self.plan_dialog.show()
+            return
+        self.plan_dialog = PlanDialog(self)
+
+    def open_history_dialog(self) -> None:
+        if self.history_dialog and self.history_dialog.exists():
+            self.history_dialog.show()
+            return
+        self.history_dialog = HistoryDialog(self)
+
     def apply_appearance(self, theme_name: str, font_family: str) -> None:
         installed_fonts = set(tkfont.families(self.root))
         if font_family not in installed_fonts:
@@ -1423,7 +2105,7 @@ class StickyTodoApp:
             return
         if not messagebox.askyesno(
             "确认导入",
-            "导入会替换当前任务、日历事项、提醒记录和外观设置。\n"
+            "导入会替换当前任务、日历事项、每日任务、体重记录和外观设置。\n"
             "窗口位置与开机启动设置不会改变，当前数据会先自动备份。",
             parent=self.root,
         ):
@@ -1448,13 +2130,34 @@ class StickyTodoApp:
         for event in self.events:
             if event.id not in imported_event_ids:
                 self.record_deletion("important_events", event.id)
+        for kind, current_items, imported_key in (
+            ("daily_templates", self.daily_templates, "daily_templates"),
+            ("daily_records", self.daily_records, "daily_records"),
+            ("weight_history", self.weight_history, "weight_history"),
+        ):
+            imported_ids = {
+                str(item.get("id")) for item in imported.get(imported_key, [])
+                if isinstance(item, dict)
+            }
+            for item in current_items:
+                if item.id not in imported_ids:
+                    self.record_deletion(kind, item.id)
         self.data["tasks"] = imported["tasks"]
         self.data["important_events"] = imported.get("important_events", [])
+        self.data["daily_templates"] = imported.get("daily_templates", [])
+        self.data["daily_records"] = imported.get("daily_records", [])
+        self.data["weight_history"] = imported.get("weight_history", [])
+        self.data["health_profile"] = imported.get("health_profile", self.health_profile)
         self.data["dismissed_alert_dates"] = imported.get("dismissed_alert_dates", [])
         imported_settings = imported.get("settings", {})
         imported_theme = str(imported_settings.get("theme", self.theme_name))
         imported_font = str(imported_settings.get("font_family", self.font_family))
         self.events = self._parse_events(self.data["important_events"])
+        self.daily_templates = self._parse_daily_templates(self.data["daily_templates"])
+        self.daily_records = self._parse_daily_records(self.data["daily_records"])
+        self.weight_history = self._parse_weight_history(self.data["weight_history"])
+        self.health_profile = self.data["health_profile"]
+        self.ensure_daily_record(self.current_date)
         self.dismissed_alert_dates = {
             str(value) for value in self.data["dismissed_alert_dates"]
         }
@@ -1464,10 +2167,14 @@ class StickyTodoApp:
                 self.touch_item(task)
         for event in self.events:
             self.touch_item(event)
+        for collection in (self.daily_templates, self.daily_records, self.weight_history):
+            for item in collection:
+                self.touch_item(item)
+        self.touch_profile()
         self.apply_appearance(imported_theme, imported_font)
         self.save()
         backup_text = f"\n原数据备份：{backup.name}" if backup else ""
-        messagebox.showinfo("导入完成", f"任务和日历数据已导入。{backup_text}", parent=self.root)
+        messagebox.showinfo("导入完成", f"任务、日历和每日记录已导入。{backup_text}", parent=self.root)
 
     def calendar_changed(self, rebuild: bool = False) -> None:
         if rebuild:
@@ -1528,6 +2235,7 @@ class StickyTodoApp:
         changed = today != self.current_date
         if changed:
             self.current_date = today
+            self.ensure_daily_record(today)
         if force or changed:
             self.date_var.set(format_date_cn(today))
             if changed:
@@ -1541,6 +2249,7 @@ class StickyTodoApp:
             self._update_alerts()
             if self.calendar_popup and self.calendar_popup.exists():
                 self.calendar_popup.refresh()
+            self.refresh_daily_view()
         if changed:
             self._schedule_midnight_refresh()
 
@@ -1820,6 +2529,10 @@ class StickyTodoApp:
                 pass
         self.data["tasks"] = [asdict(task) for task in self.tasks]
         self.data["important_events"] = [asdict(event) for event in self.events]
+        self.data["daily_templates"] = [asdict(item) for item in self.daily_templates]
+        self.data["daily_records"] = [asdict(item) for item in self.daily_records]
+        self.data["weight_history"] = [asdict(item) for item in self.weight_history]
+        self.data["health_profile"] = deepcopy(self.health_profile)
         self.data["dismissed_alert_dates"] = sorted(self.dismissed_alert_dates)
         if not self.is_docked and not self.drag_origin and not self.window_animation_target:
             self.data["window"].update(
@@ -1836,6 +2549,7 @@ class StickyTodoApp:
         self.data["settings"]["autostart"] = self.auto_var.get()
         self.data["settings"]["theme"] = self.theme_name
         self.data["settings"]["font_family"] = self.font_family
+        self.data["settings"]["active_tab"] = self.active_tab
         self.store.save(self.data)
         if schedule_sync and self.sync_enabled and not self.sync_closing:
             self.request_sync()
@@ -1861,12 +2575,16 @@ class StickyTodoApp:
             self.appearance_dialog.close()
         if self.sync_dialog and self.sync_dialog.exists():
             self.sync_dialog.close()
+        for dialog in (self.weight_dialog, self.plan_dialog, self.history_dialog):
+            if dialog and dialog.exists():
+                dialog.close()
         if self.window_animation_target:
             target = self.window_animation_target
             self._cancel_window_animation()
             set_native_window_bounds(self.root, target[2], target[3], target[0], target[1])
         for attribute in (
-            "save_job", "status_job", "midnight_job", "sync_job", "sync_poll_job"
+            "save_job", "status_job", "midnight_job", "sync_job", "sync_poll_job",
+            "native_style_job",
         ):
             job = getattr(self, attribute, None)
             if job:
@@ -1877,6 +2595,340 @@ class StickyTodoApp:
                 setattr(self, attribute, None)
         self.save()
         self.root.destroy()
+
+
+class WeightDialog:
+    WIDTH, HEIGHT = 390, 285
+
+    def __init__(self, app: StickyTodoApp):
+        self.app = app
+        self.top = tk.Toplevel(app.root)
+        self.top.title("记录体重")
+        self.top.configure(bg=PAPER_LIGHT)
+        self.top.resizable(False, False)
+        self.top.transient(app.root)
+        set_window_topmost(self.top, True)
+        unit = str(app.health_profile.get("unit", "公斤"))
+        current = app.health_profile.get("current_kg")
+        goal = app.health_profile.get("goal_kg")
+        self.unit_var = tk.StringVar(value=unit)
+        self.last_unit = unit
+        self.current_var = tk.StringVar(
+            value=f"{kg_to_display(float(current), unit):.1f}" if current is not None else ""
+        )
+        self.goal_var = tk.StringVar(
+            value=f"{kg_to_display(float(goal), unit):.1f}" if goal is not None else ""
+        )
+        self._build()
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+        self.top.bind("<Escape>", lambda _e: self.close())
+        self._position()
+
+    def exists(self) -> bool:
+        try:
+            return bool(self.top.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def show(self) -> None:
+        if self.exists():
+            self.top.lift()
+            self.top.focus_force()
+
+    def _build(self) -> None:
+        card = tk.Frame(self.top, bg=PAPER_LIGHT, padx=24, pady=20)
+        card.pack(fill="both", expand=True)
+        tk.Label(
+            card, text="体重目标", bg=PAPER_LIGHT, fg=TEXT,
+            font=(self.app.font_family, 12, "bold"), anchor="w",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
+        tk.Label(card, text="当前体重", bg=PAPER_LIGHT, fg=TEXT, font=self.app.normal_font).grid(
+            row=1, column=0, sticky="w", pady=6
+        )
+        current_entry = tk.Entry(
+            card, textvariable=self.current_var, width=16, justify="center",
+            bg=PAPER, fg=TEXT, insertbackground=TEXT, relief="flat", bd=0,
+            highlightthickness=1, highlightbackground=BORDER, font=self.app.normal_font,
+        )
+        current_entry.grid(row=1, column=1, sticky="ew", pady=6, ipady=5)
+        tk.Label(card, text="目标体重", bg=PAPER_LIGHT, fg=TEXT, font=self.app.normal_font).grid(
+            row=2, column=0, sticky="w", pady=6
+        )
+        tk.Entry(
+            card, textvariable=self.goal_var, width=16, justify="center",
+            bg=PAPER, fg=TEXT, insertbackground=TEXT, relief="flat", bd=0,
+            highlightthickness=1, highlightbackground=BORDER, font=self.app.normal_font,
+        ).grid(row=2, column=1, sticky="ew", pady=6, ipady=5)
+        tk.Label(card, text="显示单位", bg=PAPER_LIGHT, fg=TEXT, font=self.app.normal_font).grid(
+            row=3, column=0, sticky="w", pady=6
+        )
+        unit_box = ttk.Combobox(
+            card, textvariable=self.unit_var, values=("公斤", "斤"),
+            state="readonly", width=14, font=self.app.normal_font,
+        )
+        unit_box.grid(row=3, column=1, sticky="ew", pady=6)
+        unit_box.bind("<<ComboboxSelected>>", self._convert_unit)
+        card.columnconfigure(1, weight=1)
+        actions = tk.Frame(card, bg=PAPER_LIGHT)
+        actions.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(18, 0))
+        tk.Button(
+            actions, text="取消", command=self.close, relief="flat", bd=0,
+            bg=PAPER_DEEP, fg=TEXT, font=self.app.normal_font, padx=18, pady=6,
+        ).pack(side="right")
+        tk.Button(
+            actions, text="保存", command=self.apply, relief="flat", bd=0,
+            bg=ACCENT, fg="white", font=self.app.normal_font, padx=18, pady=6,
+        ).pack(side="right", padx=(0, 8))
+        current_entry.focus_set()
+
+    def _convert_unit(self, _event=None) -> None:
+        new_unit = self.unit_var.get()
+        if new_unit == self.last_unit:
+            return
+        for variable in (self.current_var, self.goal_var):
+            try:
+                kg = display_to_kg(float(variable.get()), self.last_unit)
+                variable.set(f"{kg_to_display(kg, new_unit):.1f}")
+            except ValueError:
+                pass
+        self.last_unit = new_unit
+
+    def apply(self) -> None:
+        try:
+            self.app.save_weight(
+                float(self.current_var.get()), float(self.goal_var.get()), self.unit_var.get()
+            )
+        except ValueError as exc:
+            messagebox.showerror("无法保存", str(exc), parent=self.top)
+            return
+        self.close()
+        self.app.show_status("体重记录已保存")
+
+    def _position(self) -> None:
+        self.app.root.update_idletasks()
+        x = self.app.root.winfo_rootx() + max(20, (self.app.root.winfo_width() - self.WIDTH) // 2)
+        y = self.app.root.winfo_rooty() + 50
+        left, top, right, bottom = work_area_for_point(x, y)
+        set_native_window_bounds(
+            self.top, self.WIDTH, self.HEIGHT,
+            min(max(left, x), max(left, right - self.WIDTH)),
+            min(max(top, y), max(top, bottom - self.HEIGHT)),
+        )
+
+    def close(self) -> None:
+        if self.exists():
+            self.top.destroy()
+        if self.app.weight_dialog is self:
+            self.app.weight_dialog = None
+
+
+class PlanDialog:
+    WIDTH, HEIGHT = 430, 430
+    WEEKDAYS = ("一", "二", "三", "四", "五", "六", "日")
+
+    def __init__(self, app: StickyTodoApp):
+        self.app = app
+        template = app.stair_template
+        self.top = tk.Toplevel(app.root)
+        self.top.title("调整爬楼计划")
+        self.top.configure(bg=PAPER_LIGHT)
+        self.top.resizable(False, False)
+        self.top.transient(app.root)
+        set_window_topmost(self.top, True)
+        self.target_var = tk.IntVar(value=template.target_rounds if template else 3)
+        self.floor_var = tk.IntVar(value=int(app.health_profile.get("floors", 5)))
+        self.steps_var = tk.IntVar(value=int(app.health_profile.get("steps_per_floor", 12)))
+        selected = set(template.weekdays if template else range(5))
+        self.weekday_vars = [tk.BooleanVar(value=index in selected) for index in range(7)]
+        self._build()
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+        self.top.bind("<Escape>", lambda _e: self.close())
+        self._position()
+
+    def exists(self) -> bool:
+        try:
+            return bool(self.top.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def show(self) -> None:
+        if self.exists():
+            self.top.lift()
+            self.top.focus_force()
+
+    def _build(self) -> None:
+        card = tk.Frame(self.top, bg=PAPER_LIGHT, padx=24, pady=18)
+        card.pack(fill="both", expand=True)
+        tk.Label(
+            card, text="爬楼计划", bg=PAPER_LIGHT, fg=TEXT,
+            font=(self.app.font_family, 12, "bold"), anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            card, text="首周推荐3趟；每周建议最多增加1趟，且需要你确认。",
+            bg=PAPER_LIGHT, fg=MUTED, font=self.app.small_font, anchor="w",
+        ).pack(fill="x", pady=(4, 14))
+        grid = tk.Frame(card, bg=PAPER_LIGHT)
+        grid.pack(fill="x")
+        for row, (label, variable) in enumerate((
+            ("每日目标（趟）", self.target_var),
+            ("每趟楼层", self.floor_var),
+            ("每层台阶", self.steps_var),
+        )):
+            tk.Label(grid, text=label, bg=PAPER_LIGHT, fg=TEXT, font=self.app.normal_font).grid(
+                row=row, column=0, sticky="w", pady=6
+            )
+            tk.Spinbox(
+                grid, from_=1, to=99, textvariable=variable, width=8,
+                justify="center", bg=PAPER, fg=TEXT, buttonbackground=PAPER_DEEP,
+                relief="flat", font=self.app.normal_font,
+            ).grid(row=row, column=1, sticky="e", pady=6)
+        grid.columnconfigure(1, weight=1)
+        tk.Label(
+            card, text="运动日", bg=PAPER_LIGHT, fg=TEXT,
+            font=(self.app.font_family, 10, "bold"), anchor="w",
+        ).pack(fill="x", pady=(13, 5))
+        weekday_row = tk.Frame(card, bg=PAPER_LIGHT)
+        weekday_row.pack(fill="x")
+        for index, text in enumerate(self.WEEKDAYS):
+            tk.Checkbutton(
+                weekday_row, text=text, variable=self.weekday_vars[index],
+                bg=PAPER_LIGHT, fg=TEXT, activebackground=PAPER_LIGHT,
+                selectcolor=PAPER, font=self.app.small_font, padx=3,
+            ).pack(side="left")
+        tk.Label(
+            card,
+            text="出现胸部不适、眩晕、异常气短、心跳异常或明显疼痛时，"
+                 "请停止运动并寻求专业医疗建议。",
+            bg=STATUS_BG, fg=STATUS_FG, font=self.app.small_font,
+            justify="left", wraplength=365, padx=9, pady=7,
+        ).pack(fill="x", pady=(14, 0))
+        actions = tk.Frame(card, bg=PAPER_LIGHT)
+        actions.pack(fill="x", side="bottom", pady=(14, 0))
+        tk.Button(
+            actions, text="取消", command=self.close, relief="flat", bd=0,
+            bg=PAPER_DEEP, fg=TEXT, font=self.app.normal_font, padx=18, pady=6,
+        ).pack(side="right")
+        tk.Button(
+            actions, text="应用", command=self.apply, relief="flat", bd=0,
+            bg=ACCENT, fg="white", font=self.app.normal_font, padx=18, pady=6,
+        ).pack(side="right", padx=(0, 8))
+
+    def apply(self) -> None:
+        weekdays = [index for index, variable in enumerate(self.weekday_vars) if variable.get()]
+        if not weekdays:
+            messagebox.showerror("无法保存", "请至少选择一个运动日", parent=self.top)
+            return
+        try:
+            self.app.update_stair_plan(
+                self.target_var.get(), weekdays, self.floor_var.get(), self.steps_var.get()
+            )
+        except (ValueError, tk.TclError):
+            messagebox.showerror("无法保存", "请输入有效的正整数", parent=self.top)
+            return
+        self.close()
+        self.app.show_status("每日运动计划已更新")
+
+    def _position(self) -> None:
+        self.app.root.update_idletasks()
+        x = self.app.root.winfo_rootx() + max(20, (self.app.root.winfo_width() - self.WIDTH) // 2)
+        y = self.app.root.winfo_rooty() + 35
+        left, top, right, bottom = work_area_for_point(x, y)
+        set_native_window_bounds(
+            self.top, self.WIDTH, self.HEIGHT,
+            min(max(left, x), max(left, right - self.WIDTH)),
+            min(max(top, y), max(top, bottom - self.HEIGHT)),
+        )
+
+    def close(self) -> None:
+        if self.exists():
+            self.top.destroy()
+        if self.app.plan_dialog is self:
+            self.app.plan_dialog = None
+
+
+class HistoryDialog:
+    WIDTH, HEIGHT = 500, 440
+
+    def __init__(self, app: StickyTodoApp):
+        self.app = app
+        self.top = tk.Toplevel(app.root)
+        self.top.title("每日任务历史")
+        self.top.configure(bg=PAPER_LIGHT)
+        self.top.resizable(False, False)
+        self.top.transient(app.root)
+        set_window_topmost(self.top, True)
+        self._build()
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+        self.top.bind("<Escape>", lambda _e: self.close())
+        self._position()
+
+    def exists(self) -> bool:
+        try:
+            return bool(self.top.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def show(self) -> None:
+        if self.exists():
+            self.top.lift()
+            self.top.focus_force()
+
+    def _build(self) -> None:
+        card = tk.Frame(self.top, bg=PAPER_LIGHT, padx=20, pady=16)
+        card.pack(fill="both", expand=True)
+        tk.Label(
+            card, text="最近记录", bg=PAPER_LIGHT, fg=TEXT,
+            font=(self.app.font_family, 12, "bold"), anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+        text = tk.Text(
+            card, bg=PAPER, fg=TEXT, relief="flat", bd=0,
+            highlightthickness=1, highlightbackground=BORDER,
+            font=self.app.small_font, wrap="word", padx=10, pady=8,
+        )
+        text.pack(fill="both", expand=True)
+        template = self.app.stair_template
+        floors = int(self.app.health_profile.get("floors", 5))
+        steps = int(self.app.health_profile.get("steps_per_floor", 12))
+        for record in sorted(self.app.daily_records, key=lambda item: item.date, reverse=True)[:30]:
+            if template and record.template_id != template.id:
+                continue
+            if record.target_rounds == 0:
+                line = f"{record.date}  恢复日\n"
+            else:
+                feedback = record.effort or "未评价"
+                warning = " · 有不适" if record.discomfort else ""
+                line = (
+                    f"{record.date}  {record.completed_rounds}/{record.target_rounds}趟  "
+                    f"{steps_for_rounds(record.completed_rounds, floors, steps)}级  "
+                    f"{feedback}{warning}\n"
+                )
+            text.insert("end", line)
+        text.insert("end", "\n体重记录\n")
+        unit = str(self.app.health_profile.get("unit", "公斤"))
+        for entry in sorted(self.app.weight_history, key=lambda item: item.date, reverse=True)[:30]:
+            text.insert("end", f"{entry.date}  {kg_to_display(entry.kg, unit):.1f}{unit}\n")
+        text.configure(state="disabled")
+        tk.Button(
+            card, text="关闭", command=self.close, relief="flat", bd=0,
+            bg=PAPER_DEEP, fg=TEXT, font=self.app.normal_font, padx=18, pady=6,
+        ).pack(side="right", pady=(10, 0))
+
+    def _position(self) -> None:
+        self.app.root.update_idletasks()
+        x = self.app.root.winfo_rootx() + max(20, (self.app.root.winfo_width() - self.WIDTH) // 2)
+        y = self.app.root.winfo_rooty() + 35
+        left, top, right, bottom = work_area_for_point(x, y)
+        set_native_window_bounds(
+            self.top, self.WIDTH, self.HEIGHT,
+            min(max(left, x), max(left, right - self.WIDTH)),
+            min(max(top, y), max(top, bottom - self.HEIGHT)),
+        )
+
+    def close(self) -> None:
+        if self.exists():
+            self.top.destroy()
+        if self.app.history_dialog is self:
+            self.app.history_dialog = None
 
 
 class AppearanceDialog:

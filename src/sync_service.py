@@ -7,8 +7,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-SYNC_VERSION = 1
+SYNC_VERSION = 2
 SYNC_FOLDER_NAME = "StickyTodoCN-sync"
+COLLECTIONS = (
+    "tasks", "important_events", "daily_templates", "daily_records", "weight_history"
+)
 
 
 def utc_now() -> str:
@@ -41,15 +44,15 @@ def _latest_by_id(records: list[dict]) -> dict[str, dict]:
 
 
 def validate_payload(payload: dict) -> None:
-    if not isinstance(payload, dict) or payload.get("sync_version") != SYNC_VERSION:
+    if not isinstance(payload, dict) or payload.get("sync_version") not in (1, SYNC_VERSION):
         raise ValueError("不支持的同步版本")
-    for key in ("tasks", "important_events", "dismissed_alert_dates"):
+    for key in (*COLLECTIONS, "dismissed_alert_dates"):
         if not isinstance(payload.get(key, []), list):
             raise ValueError(f"同步字段 {key} 格式错误")
     tombstones = payload.get("tombstones", {})
     if not isinstance(tombstones, dict):
         raise ValueError("同步删除记录格式错误")
-    for kind in ("tasks", "important_events"):
+    for kind in COLLECTIONS:
         if not isinstance(tombstones.get(kind, {}), dict):
             raise ValueError(f"同步删除记录 {kind} 格式错误")
 
@@ -63,13 +66,13 @@ def _safe_order(value) -> int:
 
 def merge_payloads(payloads: list[dict]) -> dict:
     valid = [payload for payload in payloads if isinstance(payload, dict)]
-    tasks = _latest_by_id(
-        [item for payload in valid for item in payload.get("tasks", [])]
-    )
-    events = _latest_by_id(
-        [item for payload in valid for item in payload.get("important_events", [])]
-    )
-    tombstones: dict[str, dict[str, dict]] = {"tasks": {}, "important_events": {}}
+    records = {
+        kind: _latest_by_id(
+            [item for payload in valid for item in payload.get(kind, [])]
+        )
+        for kind in COLLECTIONS
+    }
+    tombstones: dict[str, dict[str, dict]] = {kind: {} for kind in COLLECTIONS}
     for payload in valid:
         raw_tombstones = payload.get("tombstones", {})
         if not isinstance(raw_tombstones, dict):
@@ -86,18 +89,13 @@ def merge_payloads(payloads: list[dict]) -> dict:
                 if current is None or tombstone_key(raw) > tombstone_key(current):
                     tombstones[kind][item_id] = deepcopy(raw)
 
-    for item_id, deleted in list(tombstones["tasks"].items()):
-        item = tasks.get(item_id)
-        if item and tombstone_key(deleted) >= version_key(item):
-            tasks.pop(item_id, None)
-        elif item:
-            tombstones["tasks"].pop(item_id, None)
-    for item_id, deleted in list(tombstones["important_events"].items()):
-        item = events.get(item_id)
-        if item and tombstone_key(deleted) >= version_key(item):
-            events.pop(item_id, None)
-        elif item:
-            tombstones["important_events"].pop(item_id, None)
+    for kind in COLLECTIONS:
+        for item_id, deleted in list(tombstones[kind].items()):
+            item = records[kind].get(item_id)
+            if item and tombstone_key(deleted) >= version_key(item):
+                records[kind].pop(item_id, None)
+            elif item:
+                tombstones[kind].pop(item_id, None)
 
     dismissed = sorted({
         str(value)
@@ -106,14 +104,36 @@ def merge_payloads(payloads: list[dict]) -> dict:
         if value
     })
     merged_tasks = sorted(
-        tasks.values(), key=lambda item: (_safe_order(item.get("order", 0)), str(item.get("id", "")))
+        records["tasks"].values(),
+        key=lambda item: (_safe_order(item.get("order", 0)), str(item.get("id", "")))
     )
     merged_events = sorted(
-        events.values(), key=lambda item: (str(item.get("date", "")), str(item.get("id", "")))
+        records["important_events"].values(),
+        key=lambda item: (str(item.get("date", "")), str(item.get("id", "")))
     )
+    merged_daily_templates = sorted(
+        records["daily_templates"].values(),
+        key=lambda item: (str(item.get("category", "")), str(item.get("id", ""))),
+    )
+    merged_daily_records = sorted(
+        records["daily_records"].values(),
+        key=lambda item: (str(item.get("date", "")), str(item.get("template_id", ""))),
+    )
+    merged_weights = sorted(
+        records["weight_history"].values(), key=lambda item: str(item.get("date", ""))
+    )
+    profiles = [
+        payload.get("health_profile") for payload in valid
+        if isinstance(payload.get("health_profile"), dict)
+    ]
+    health_profile = max(profiles, key=version_key, default={})
     return {
         "tasks": merged_tasks,
         "important_events": merged_events,
+        "daily_templates": merged_daily_templates,
+        "daily_records": merged_daily_records,
+        "weight_history": merged_weights,
+        "health_profile": deepcopy(health_profile),
         "dismissed_alert_dates": dismissed,
         "tombstones": tombstones,
     }
@@ -133,6 +153,10 @@ def build_payload(data: dict, device_id: str) -> dict:
         "written_at": utc_now(),
         "tasks": tasks,
         "important_events": deepcopy(data.get("important_events", [])),
+        "daily_templates": deepcopy(data.get("daily_templates", [])),
+        "daily_records": deepcopy(data.get("daily_records", [])),
+        "weight_history": deepcopy(data.get("weight_history", [])),
+        "health_profile": deepcopy(data.get("health_profile", {})),
         "dismissed_alert_dates": list(data.get("dismissed_alert_dates", [])),
         "tombstones": deepcopy(data.get("sync", {}).get("tombstones", {})),
     }

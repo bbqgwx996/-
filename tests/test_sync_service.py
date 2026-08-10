@@ -19,12 +19,13 @@ def task(item_id, text, timestamp, device="device-a", order=0):
     }
 
 
-def payload(tasks=None, events=None, dismissed=None, tombstones=None):
+def payload(tasks=None, events=None, dismissed=None, tombstones=None, **extra):
     return {
         "tasks": tasks or [],
         "important_events": events or [],
         "dismissed_alert_dates": dismissed or [],
         "tombstones": tombstones or {"tasks": {}, "important_events": {}},
+        **extra,
     }
 
 
@@ -90,6 +91,63 @@ class SyncMergeTests(unittest.TestCase):
         self.assertEqual(["active"], [item["id"] for item in result["tasks"]])
         self.assertNotIn("settings", result)
         self.assertNotIn("window", result)
+
+    def test_daily_records_weights_and_profile_merge_by_timestamp(self):
+        older = payload(
+            daily_records=[{
+                "id": "daily-stairs:2026-08-10", "template_id": "daily-stairs",
+                "date": "2026-08-10", "target_rounds": 3,
+                "completed_rounds": 1, "completed": False,
+                "updated_at": "2026-08-10T01:00:00Z", "updated_by": "device-a",
+            }],
+            weight_history=[{
+                "id": "weight:2026-08-10", "date": "2026-08-10", "kg": 72.0,
+                "updated_at": "2026-08-10T01:00:00Z", "updated_by": "device-a",
+            }],
+            health_profile={
+                "id": "profile", "goal_kg": 65.0,
+                "updated_at": "2026-08-10T01:00:00Z", "updated_by": "device-a",
+            },
+        )
+        newer = payload(
+            daily_records=[{
+                "id": "daily-stairs:2026-08-10", "template_id": "daily-stairs",
+                "date": "2026-08-10", "target_rounds": 3,
+                "completed_rounds": 3, "completed": True,
+                "updated_at": "2026-08-10T02:00:00Z", "updated_by": "device-b",
+            }],
+            weight_history=[{
+                "id": "weight:2026-08-10", "date": "2026-08-10", "kg": 71.5,
+                "updated_at": "2026-08-10T02:00:00Z", "updated_by": "device-b",
+            }],
+            health_profile={
+                "id": "profile", "goal_kg": 64.0,
+                "updated_at": "2026-08-10T02:00:00Z", "updated_by": "device-b",
+            },
+        )
+        merged = merge_payloads([older, newer])
+        self.assertEqual(3, merged["daily_records"][0]["completed_rounds"])
+        self.assertEqual(71.5, merged["weight_history"][0]["kg"])
+        self.assertEqual(64.0, merged["health_profile"]["goal_kg"])
+
+    def test_daily_tombstone_propagates_deletion(self):
+        data = payload(
+            daily_records=[{
+                "id": "daily-stairs:2026-08-10", "template_id": "daily-stairs",
+                "date": "2026-08-10", "target_rounds": 3,
+                "updated_at": "2026-08-10T01:00:00Z", "updated_by": "device-a",
+            }],
+            tombstones={
+                "daily_records": {
+                    "daily-stairs:2026-08-10": {
+                        "deleted_at": "2026-08-10T02:00:00Z", "deleted_by": "device-b",
+                    }
+                }
+            },
+        )
+        merged = merge_payloads([data])
+        self.assertEqual([], merged["daily_records"])
+        self.assertIn("daily-stairs:2026-08-10", merged["tombstones"]["daily_records"])
 
 
 class SyncEngineTests(unittest.TestCase):
